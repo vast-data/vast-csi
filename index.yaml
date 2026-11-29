@@ -18,6 +18,28 @@ entries:
     version: 1.0.0
   vastblock:
   - apiVersion: v2
+    created: "2026-11-29T08:29:56.807122516Z"
+    dependencies:
+    - name: vast-common
+      repository: file://../common
+      version: 1.0.0
+    description: Helm chart for Deployment of VAST Container Storage Interface (CSI)
+    digest: e19e10be0afeeef1199fd7992b7292de0d884dd563436e9dd1576f90ca8f7d31
+    home: https://support.vastdata.com/s/topic/0TOV400000018tBOAQ/vast-csi-driver
+    icon: https://uploads.vastdata.com/2020/04/vast-white-1.svg
+    keywords:
+    - vast
+    - csi
+    - block
+    - driver
+    - vastdata
+    - csi-driver
+    name: vastblock
+    type: application
+    urls:
+    - https://github.com/vast-data/vast-csi/releases/download/helm-vastblock-2.7.4/vastblock-2.7.4.tgz
+    version: 2.7.4
+  - apiVersion: v2
     created: "2026-11-02T16:19:40.254695744Z"
     dependencies:
     - name: vast-common
@@ -354,6 +376,29 @@ entries:
     - https://github.com/vast-data/vast-csi/releases/download/helm-vastblock-0.1.0/vastblock-0.1.0.tgz
     version: 0.1.0
   vastcosi:
+  - apiVersion: v2
+    created: "2026-11-29T08:29:56.99845154Z"
+    dependencies:
+    - name: vast-common
+      repository: file://../common
+      version: 1.0.0
+    description: Helm chart for Deployment of VAST Container Object Storage Interface
+      (COSI)
+    digest: 16d217addd8ce284b95b2d44478f35ea6f9015a4205e1e0056ebe3ff2d435af5
+    home: https://support.vastdata.com/s/topic/0TOV400000026yzOAA/vast-csi-driver
+    icon: https://uploads.vastdata.com/2020/04/vast-white-1.svg
+    keywords:
+    - vast
+    - csi
+    - driver
+    - vastdata
+    - cosi
+    - cosi-driver
+    name: vastcosi
+    type: application
+    urls:
+    - https://github.com/vast-data/vast-csi/releases/download/helm-vastcosi-2.7.4/vastcosi-2.7.4.tgz
+    version: 2.7.4
   - apiVersion: v2
     created: "2026-11-02T16:19:40.397024891Z"
     dependencies:
@@ -805,6 +850,27 @@ entries:
     version: 2.4.0
   vastcsi:
   - apiVersion: v2
+    created: "2026-11-29T08:29:57.226157038Z"
+    dependencies:
+    - name: vast-common
+      repository: file://../common
+      version: 1.0.0
+    description: Helm chart for Deployment of VAST Container Storage Interface (CSI)
+    digest: aa334cf78e9fd4a3eb174a448776031fe8ce700f8593ce7e235896baf3136d0a
+    home: https://support.vastdata.com/s/topic/0TOV400000026yzOAA/vast-csi-driver
+    icon: https://uploads.vastdata.com/2020/04/vast-white-1.svg
+    keywords:
+    - vast
+    - csi
+    - driver
+    - vastdata
+    - csi-driver
+    name: vastcsi
+    type: application
+    urls:
+    - https://github.com/vast-data/vast-csi/releases/download/helm-vastcsi-2.7.4/vastcsi-2.7.4.tgz
+    version: 2.7.4
+  - apiVersion: v2
     created: "2026-11-02T16:19:40.640514223Z"
     dependencies:
     - name: vast-common
@@ -936,9 +1002,9 @@ entries:
     - https://github.com/vast-data/vast-csi/releases/download/helm-vastcsi-2.6.6-hf2/vastcsi-2.6.6-hf2.tgz
     version: 2.6.6-hf2
   - apiVersion: v2
-    created: "2026-09-17T20:27:55.851729623Z"
+    created: "2026-09-30T14:05:39.498830322Z"
     description: Helm chart for Deployment of VAST Container Storage Interface (CSI)
-    digest: b0644716225390d7eb9463c16c0fbce291de43952f8f97baec0f1389275429a0
+    digest: 72f2ba38f1f2d656e7877471c3315fc81516627143c09775d61761f11e78ca16
     home: https://support.vastdata.com/s/topic/0TOV400000026yzOAA/vast-csi-driver
     icon: https://uploads.vastdata.com/2020/04/vast-white-1.svg
     keywords:
@@ -953,9 +1019,9 @@ entries:
     - https://github.com/vast-data/vast-csi/releases/download/helm-vastcsi-2.6.6-hf1/vastcsi-2.6.6-hf1.tgz
     version: 2.6.6-hf1
   - apiVersion: v2
-    created: "2026-09-30T14:05:39.498830322Z"
+    created: "2026-09-17T20:27:55.851729623Z"
     description: Helm chart for Deployment of VAST Container Storage Interface (CSI)
-    digest: 72f2ba38f1f2d656e7877471c3315fc81516627143c09775d61761f11e78ca16
+    digest: b0644716225390d7eb9463c16c0fbce291de43952f8f97baec0f1389275429a0
     home: https://support.vastdata.com/s/topic/0TOV400000026yzOAA/vast-csi-driver
     icon: https://uploads.vastdata.com/2020/04/vast-white-1.svg
     keywords:
@@ -1447,4 +1513,4 @@ entries:
     urls:
     - https://github.com/vast-data/vast-csi/releases/download/helm-vastcsi-operator-2.5.0/vastcsi-operator-2.5.0.tgz
     version: 2.5.0
-generated: "2026-11-02T16:19:40.640895691Z"
+generated: "2026-11-29T08:29:57.226686818Z"
