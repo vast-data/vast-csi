@@ -21,7 +21,6 @@ import (
 
 	"go.uber.org/zap"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -33,15 +32,21 @@ func (k *K8sClient) HasFinalizer(obj client.Object, finalizer string) bool {
 }
 
 // AddFinalizer adds a finalizer to a resource if it doesn't already exist and updates it.
-// Uses controllerutil.AddFinalizer for consistency with standard Kubernetes patterns.
+// Persists via PatchWithRetry so conflict retries re-Get the full object (finalizers +
+// annotations) instead of a metadata-only refresh + full Update clobber.
 func (k *K8sClient) AddFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
-	if controllerutil.AddFinalizer(obj, finalizer) {
-		k.logger.Info("adding finalizer to resource",
-			zap.String("kind", obj.GetObjectKind().GroupVersionKind().Kind),
-			zap.String("name", obj.GetName()),
-			zap.String("namespace", obj.GetNamespace()),
-			zap.String("finalizer", finalizer))
-		return k.updateFinalizerWithRetry(ctx, obj)
+	if controllerutil.ContainsFinalizer(obj, finalizer) {
+		return nil
+	}
+	k.logger.Info("adding finalizer to resource",
+		zap.String("kind", obj.GetObjectKind().GroupVersionKind().Kind),
+		zap.String("name", obj.GetName()),
+		zap.String("namespace", obj.GetNamespace()),
+		zap.String("finalizer", finalizer))
+	if err := k.PatchWithRetry(ctx, obj, func() {
+		controllerutil.AddFinalizer(obj, finalizer)
+	}); err != nil && !apierrors.IsNotFound(err) {
+		return err
 	}
 	return nil
 }
@@ -50,31 +55,58 @@ func (k *K8sClient) AddFinalizer(ctx context.Context, obj client.Object, finaliz
 // Returns (true, nil) when the finalizer was freshly added, (false, nil) when
 // it was already present, and (false, err) on any API error.
 func (k *K8sClient) EnsureFinalizer(ctx context.Context, obj client.Object, finalizer string) (bool, error) {
-	if controllerutil.AddFinalizer(obj, finalizer) {
-		k.logger.Info("adding finalizer to resource",
-			zap.String("kind", obj.GetObjectKind().GroupVersionKind().Kind),
-			zap.String("name", obj.GetName()),
-			zap.String("namespace", obj.GetNamespace()),
-			zap.String("finalizer", finalizer))
-		return true, k.updateFinalizerWithRetry(ctx, obj)
+	if controllerutil.ContainsFinalizer(obj, finalizer) {
+		return false, nil
 	}
-	return false, nil
+	k.logger.Info("adding finalizer to resource",
+		zap.String("kind", obj.GetObjectKind().GroupVersionKind().Kind),
+		zap.String("name", obj.GetName()),
+		zap.String("namespace", obj.GetNamespace()),
+		zap.String("finalizer", finalizer))
+	var added bool
+	if err := k.PatchWithRetry(ctx, obj, func() {
+		added = controllerutil.AddFinalizer(obj, finalizer)
+	}); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return added, nil
 }
 
 // RemoveFinalizer removes a finalizer from a resource if it exists and updates it.
-// Uses controllerutil.RemoveFinalizer for consistency with standard Kubernetes patterns.
 // NotFound is treated as success: if the object is already gone the finalizer
 // is effectively removed (common when two reconciles race on deletion).
+// Uses PatchWithRetry so concurrent annotation/finalizer writers are not clobbered.
 func (k *K8sClient) RemoveFinalizer(ctx context.Context, obj client.Object, finalizer string) error {
-	if controllerutil.RemoveFinalizer(obj, finalizer) {
-		k.logger.Info("removing finalizer from resource",
-			zap.String("kind", obj.GetObjectKind().GroupVersionKind().Kind),
-			zap.String("name", obj.GetName()),
-			zap.String("namespace", obj.GetNamespace()),
-			zap.String("finalizer", finalizer))
-		if err := k.updateFinalizerWithRetry(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-			return err
+	return k.RemoveFinalizers(ctx, obj, finalizer)
+}
+
+// RemoveFinalizers removes the named finalizers in a single PatchWithRetry.
+// Skips the patch when none are present. NotFound is success. Does not touch
+// other finalizers on the object.
+func (k *K8sClient) RemoveFinalizers(ctx context.Context, obj client.Object, finalizers ...string) error {
+	present := make([]string, 0, len(finalizers))
+	for _, f := range finalizers {
+		if controllerutil.ContainsFinalizer(obj, f) {
+			present = append(present, f)
 		}
+	}
+	if len(present) == 0 {
+		return nil
+	}
+	k.logger.Info("removing finalizers from resource",
+		zap.String("kind", obj.GetObjectKind().GroupVersionKind().Kind),
+		zap.String("name", obj.GetName()),
+		zap.String("namespace", obj.GetNamespace()),
+		zap.Strings("finalizers", present))
+	if err := k.PatchWithRetry(ctx, obj, func() {
+		for _, f := range finalizers {
+			controllerutil.RemoveFinalizer(obj, f)
+		}
+	}); err != nil && !apierrors.IsNotFound(err) {
+		return err
 	}
 	return nil
 }
@@ -91,32 +123,10 @@ func (k *K8sClient) ClearFinalizers(ctx context.Context, obj client.Object) erro
 		zap.String("name", obj.GetName()),
 		zap.String("namespace", obj.GetNamespace()),
 		zap.Strings("finalizers", obj.GetFinalizers()))
-	obj.SetFinalizers(nil)
-	return k.updateFinalizerWithRetry(ctx, obj)
-}
-
-func (k *K8sClient) updateFinalizerWithRetry(ctx context.Context, obj client.Object) error {
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		return k.finalizerRetryOnConflictFunc(ctx, obj)
-	})
-	if err != nil && !apierrors.IsNotFound(err) {
-		k.logger.Error("failed to update finalizer on resource",
-			zap.Error(err),
-			zap.String("kind", obj.GetObjectKind().GroupVersionKind().Kind),
-			zap.String("name", obj.GetName()),
-			zap.String("namespace", obj.GetNamespace()))
+	if err := k.PatchWithRetry(ctx, obj, func() {
+		obj.SetFinalizers(nil)
+	}); err != nil && !apierrors.IsNotFound(err) {
+		return err
 	}
-	return err
-}
-
-func (k *K8sClient) finalizerRetryOnConflictFunc(ctx context.Context, obj client.Object) error {
-	err := k.UpdateObject(ctx, obj)
-	if apierrors.IsConflict(err) {
-		uErr := k.refreshObjectMetadata(ctx, obj)
-		if uErr != nil {
-			return uErr
-		}
-		k.logger.Info("retrying finalizer update after conflict")
-	}
-	return err
+	return nil
 }

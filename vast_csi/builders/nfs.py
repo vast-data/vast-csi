@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional, final
 from plumbum import local
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
 from vast_csi import csi_types as types
 from vast_csi.quantity import parse_quantity
 from vast_csi.capabilities import Capabilities
@@ -171,7 +171,7 @@ class EmptyVolumeBuilder(FileSystemProvisionBase):
 @final
 @dataclass
 class VolumeFromBucketBuilder(FileSystemProvisionBase):
-    """Bind an inline ephemeral volume to an existing S3 bucket view."""
+    """Bind a StorageClass / dynamic volume to an existing S3 bucket view."""
 
     bucket_name: Optional[str] = None
 
@@ -229,6 +229,7 @@ class VolumeFromBucketBuilder(FileSystemProvisionBase):
         nfs_protocol = self.mount_protocol
         protocols = list(view.protocols or [])
         if not any(p.upper() == nfs_protocol.upper() for p in protocols):
+            # SC CreateVolume path only — CSI-inline EV rejects bucket_name before this builder.
             self.vms_session.views.update(view.id, protocols=protocols + [nfs_protocol])
 
         export_path = view.path

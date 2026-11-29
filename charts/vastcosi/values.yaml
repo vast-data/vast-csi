@@ -22,8 +22,11 @@ secretName: ""
 # API endpoint of VAST appliance - must be provided by user
 endpoint: ""
 
-# Set true to enable certificate validity test
-verifySsl: false
+# Verify VMS TLS certificates (extensions-controller --ssl-verify and driver X_CSI_ENABLE_VMS_SSL_VERIFICATION).
+# Self-signed VMS needs sslCert / sslCertsSecretName / credentials ssl_cert, or set false.
+# With verify on and no custom CA, system trust is used; untrusted VMS fails at runtime TLS (not helm install).
+# Chart CA and credentials/SC ssl_cert are ignored when verifySsl is false.
+verifySsl: true
 
 # Path (absolute or relative) to SSL certificate for verifying the VAST REST API.
 # Must be set using `set-file` option eg `--set-file sslCert=< path to sslCert.crt >`
@@ -55,10 +58,25 @@ bucketClassDefaults:
   viewPolicy: ""
   # On bucket delete behavior. By default, Vast Cluster bucket will be removed.
   deletionPolicy: "Delete"
-  # Scheme utilized for creating bucket endpoint. Must be one of: http, https
-  scheme: "http"
+  # S3 endpoint scheme in BucketAccess credentials (http|https). Default https.
+  # Opt back to cleartext with scheme: "http" (driver logs a WARNING).
+  # Upgrade: classes that omitted scheme flip from old default http → https;
+  # pin http here if the VIP pool has no S3 TLS (existing Secrets unchanged).
+  scheme: "https"
   # Optional bucket size limit (Kubernetes quantity, e.g. 30Gi). Omit for no quota.
   maxSize: ""
+  # Opt-in writable bucket clones via BucketClaim cosi.vastdata.com/sourceBucket.
+  # Default false (fail closed). Emits BucketClass parameter allow_clones.
+  allowClones: false
+  # POSIX UID pool for managed local bucket-owner users.
+  # Default [50000, 1050000) keeps VAST < 5.4 working without chart values changes.
+  # Both set → random uid in [min, min+count). Both empty → omit uid (VAST ≥ 5.4;
+  # driver fails hard below that). Set both or leave both empty.
+  # min >= 0; last uid (min + count - 1) must be <= 2147483647 (signed 32-bit).
+  # Prefer strings; unquoted ints are OK (chart formats float64 as decimals).
+  userUidPool:
+    min: "50000"
+    count: "1000000"
 
 bucketClasses: {}
 # bucketClasses:
@@ -102,6 +120,17 @@ bucketClasses: {}
 #     vipPool: vippool-1
 #     bucketOwner: corp-s3-service-account@corp.local
 #     bucketOwnerContext: AD   # required with bucketOwner; use local on lab without AD
+#
+#   # Default userUidPool is [50000, 1050000). Override range, or clear both
+#   # min/count to omit uid (VAST ≥ 5.4 only):
+#   # vastdata-bucket-wide-uid:
+#   #   userUidPool:
+#   #     min: 0
+#   #     count: 2147483647
+#   # vastdata-bucket-omit-uid:
+#   #   userUidPool:
+#   #     min: ""
+#   #     count: ""
 #
 # Grant notes (BucketAccessClass parameters — see examples/cosi/):
 #   - VMS enforces a 2 access-key limit per user per tenant; shared service
@@ -149,7 +178,7 @@ csiDriverName: csi.vastdata.com
 image:
   csiVastPlugin:
     repository: vastdataorg/csi
-    tag: v2.7.1  # the version of the Vast COSI driver
+    tag: v2.7.4  # the version of the Vast COSI driver
     imagePullPolicy: IfNotPresent
   objectstorageProvisioner:
     # v0.2.2: Update path calls Add/Grant. Nested staging path is obsolete.

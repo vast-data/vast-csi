@@ -1,8 +1,10 @@
 import shlex
 from typing import Optional
 
-from easypy.resilience import retrying
-from easypy.units import MINUTE
+import tenacity
+
+from vast_csi.common.units import MINUTE
+
 from plumbum import FG
 from plumbum.commands.processes import ProcessExecutionError
 
@@ -22,7 +24,7 @@ class Namespace(KubernetesResource):
         return name
 
     def ensure(self, name: str) -> str:
-        from easypy.bunch import Bunch
+        from vast_csi.common.bunch import Bunch
         self.apply([Bunch.from_dict({
             "apiVersion": "v1",
             "kind": "Namespace",
@@ -57,10 +59,11 @@ class Pod(KubernetesResource):
         )
         return self._apply_and_record(manifest, record_on_create=record_on_create)
 
-    @retrying.debug(
-        times=5,
-        acceptable=ProcessExecutionError,
-        pred=lambda e: "EOF" in str(e),
+    @tenacity.retry(
+        retry=tenacity.retry_if_exception(lambda e: isinstance(e, ProcessExecutionError) and "EOF" in str(e)),
+        stop=tenacity.stop_after_attempt(6),
+        wait=tenacity.wait_fixed(1),
+        reraise=True,
     )
     def exec(self, pod_name: str, command: str, *, timeout: float = EXEC_TIMEOUT):
         """Run *command* in a pod via kubectl exec. Use this to inspect volume data.

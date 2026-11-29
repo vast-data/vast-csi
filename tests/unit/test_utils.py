@@ -1,7 +1,14 @@
-import pytest
-from unittest.mock import Mock, patch
+from contextlib import ExitStack, nullcontext
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 import threading
 import time
+
+import pytest
+from plumbum import ProcessExecutionError
+
+from vast_csi.plugins.block import BlockNode
+from vast_csi.plugins.nfs import CsiNode
 from vast_csi.utils import (
     is_ver_nfs4_present,
     generate_ip_range,
@@ -15,7 +22,12 @@ from vast_csi.utils import (
     get_mount,
     get_volume_mount,
     get_tmpfs_mount,
+    probe_path,
+    PublishPathState,
+    run_with_timeout,
 )
+import vast_csi.plugins.block as block_plugin
+import vast_csi.plugins.nfs as nfs_plugin
 
 
 @pytest.mark.parametrize("volume_id, expected", [
@@ -743,3 +755,379 @@ def test_build_snapshot_name_preserves_leading_id_when_truncated():
     )
     assert len(result) == 128
     assert result.startswith(f"csi-{snap_id}-")
+
+
+class TestProbePath:
+    """Bounded stat: only ENOENT is gone; other mount errnos are corrupted."""
+
+    def test_missing_enoent(self, tmp_path):
+        assert probe_path(tmp_path / "no-such-path", timeout=2) is PublishPathState.MISSING
+
+    def test_present(self, tmp_path):
+        p = tmp_path / "here"
+        p.mkdir()
+        assert probe_path(p, timeout=2) is PublishPathState.PRESENT
+
+    @pytest.mark.parametrize("err", [
+        OSError(5, "Input/output error"),       # EIO
+        OSError(116, "Stale file handle"),      # ESTALE
+        OSError(107, "Transport endpoint is not connected"),  # ENOTCONN
+        OSError(112, "Host is down"),           # EHOSTDOWN
+        OSError(19, "No such device"),          # ENODEV
+        OSError(110, "Connection timed out"),   # ETIMEDOUT
+        OSError(13, "Permission denied"),       # EACCES
+        OSError(11, "Resource temporarily unavailable"),  # EWOULDBLOCK
+    ])
+    def test_corrupted_errnos(self, err):
+        with patch("vast_csi.utils.os.stat", side_effect=err):
+            assert probe_path("/mnt/dead-nfs", timeout=2) is PublishPathState.CORRUPTED
+
+    def test_other_errno_is_error(self):
+        with patch("vast_csi.utils.os.stat", side_effect=OSError(1, "Operation not permitted")):
+            assert probe_path("/mnt/dead-nfs", timeout=2) is PublishPathState.ERROR
+
+    def test_timeout(self):
+        with patch("vast_csi.utils.run_with_timeout", side_effect=TimeoutError("timed out")) as rwt:
+            assert probe_path("/mnt/hard-nfs", timeout=1) is PublishPathState.TIMED_OUT
+        assert rwt.call_args.args[1] == 1
+
+
+class TestNfsNodeUnpublish:
+    """NodeUnpublish decides umount from mount table; lazy escape hatch under flag."""
+
+    def _conf(self, **kwargs):
+        defaults = dict(
+            unmount_attempts=3,
+            mount_umount_timeout=5,
+            force_lazy_umount_on_timeout=False,
+        )
+        defaults.update(kwargs)
+        return SimpleNamespace(**defaults)
+
+    def test_umount_when_mount_present_even_if_path_not_enoent(self, monkeypatch, tmp_path):
+        """Soft-EIO style: mount table has entry; path is present — still umount."""
+        target = tmp_path / "publish"
+        target.mkdir()
+        monkeypatch.setattr(nfs_plugin, "CONF", self._conf())
+
+        with (
+            patch.object(nfs_plugin, "resource_locked", return_value=nullcontext()),
+            patch.object(nfs_plugin, "get_volume_mount", side_effect=[MagicMock(), None]) as gvm,
+            patch.object(nfs_plugin, "umount") as umount,
+            patch.object(nfs_plugin, "probe_path", return_value=PublishPathState.PRESENT),
+            patch.object(nfs_plugin, "umount_tmpfs"),
+            patch.object(nfs_plugin.os, "rmdir") as rmdir,
+        ):
+            CsiNode().NodeUnpublishVolume(
+                volume_id="vol-1",
+                target_path=str(target),
+                exit_stack=ExitStack(),
+            )
+
+        assert gvm.call_count == 2
+        umount.assert_called_once()
+        assert umount.call_args.kwargs.get("lazy") is not True
+        rmdir.assert_called_once()
+
+    def test_lazy_umount_on_process_error_when_flag_set(self, monkeypatch, tmp_path):
+        target = tmp_path / "publish"
+        target.mkdir()
+        monkeypatch.setattr(nfs_plugin, "CONF", self._conf(force_lazy_umount_on_timeout=True))
+        busy = ProcessExecutionError(
+            argv=["umount", str(target)], retcode=32, stdout="", stderr="device is busy",
+        )
+
+        with (
+            patch.object(nfs_plugin, "resource_locked", return_value=nullcontext()),
+            patch.object(nfs_plugin, "get_volume_mount", side_effect=[MagicMock(), None]),
+            patch.object(nfs_plugin, "umount", side_effect=[busy, True]) as umount,
+            patch.object(nfs_plugin, "probe_path", return_value=PublishPathState.MISSING),
+            patch.object(nfs_plugin, "umount_tmpfs"),
+        ):
+            CsiNode().NodeUnpublishVolume(
+                volume_id="vol-1",
+                target_path=str(target),
+                exit_stack=ExitStack(),
+            )
+
+        assert umount.call_count == 2
+        assert umount.call_args_list[1].kwargs.get("lazy") is True
+
+    def test_corrupted_stat_lazy_unmounts_and_skips_rmdir(self, monkeypatch, tmp_path):
+        """Unreachable path: lazy umount, no exists()/rmdir."""
+        target = tmp_path / "publish"
+        target.mkdir()
+        monkeypatch.setattr(nfs_plugin, "CONF", self._conf())
+
+        with (
+            patch.object(nfs_plugin, "resource_locked", return_value=nullcontext()),
+            patch.object(nfs_plugin, "get_volume_mount", return_value=None),
+            patch.object(nfs_plugin, "umount") as umount,
+            patch.object(
+                nfs_plugin, "probe_path",
+                side_effect=[PublishPathState.CORRUPTED, PublishPathState.TIMED_OUT],
+            ),
+            patch.object(nfs_plugin, "umount_tmpfs") as umount_tmpfs,
+            patch.object(nfs_plugin.os, "rmdir") as rmdir,
+        ):
+            CsiNode().NodeUnpublishVolume(
+                volume_id="vol-1",
+                target_path=str(target),
+                exit_stack=ExitStack(),
+            )
+
+        umount.assert_called_once()
+        assert umount.call_args.kwargs.get("lazy") is True
+        umount_tmpfs.assert_called_once()
+        rmdir.assert_not_called()
+
+
+class TestNfsNodeGetVolumeStats:
+    """NodeGetVolumeStats must not block a gRPC worker on a dead hard NFS mount."""
+
+    def _abort_code(self, excinfo):
+        return excinfo.value.args[0]
+
+    def _conf(self, **kwargs):
+        defaults = dict(mount_umount_timeout=90)
+        defaults.update(kwargs)
+        return SimpleNamespace(**defaults)
+
+    def test_healthy_mount_returns_stats(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(nfs_plugin, "CONF", self._conf())
+        with (
+            patch.object(nfs_plugin, "probe_path", return_value=PublishPathState.PRESENT),
+            patch.object(nfs_plugin, "get_volume_mount", return_value=MagicMock()),
+        ):
+            resp = CsiNode().NodeGetVolumeStats(volume_id="vol-1", volume_path=str(tmp_path))
+        assert len(resp.usage) == 2
+
+    def test_missing_path_is_not_found(self, monkeypatch, tmp_path):
+        with (
+            patch.object(nfs_plugin, "probe_path", return_value=PublishPathState.MISSING),
+            pytest.raises(nfs_plugin.Abort) as excinfo,
+        ):
+            CsiNode().NodeGetVolumeStats(volume_id="vol-1", volume_path=str(tmp_path))
+        assert self._abort_code(excinfo) is nfs_plugin.NOT_FOUND
+
+    @pytest.mark.parametrize("state", [PublishPathState.CORRUPTED, PublishPathState.TIMED_OUT])
+    def test_unreachable_stat_is_unavailable_without_statvfs(self, monkeypatch, tmp_path, state):
+        """Dead server: fail fast with UNAVAILABLE, never reach ismount/statvfs."""
+        with (
+            patch.object(nfs_plugin, "probe_path", return_value=state),
+            patch.object(nfs_plugin, "get_volume_mount") as gvm,
+            patch.object(nfs_plugin.os, "statvfs") as statvfs,
+            pytest.raises(nfs_plugin.Abort) as excinfo,
+        ):
+            CsiNode().NodeGetVolumeStats(volume_id="vol-1", volume_path=str(tmp_path))
+        assert self._abort_code(excinfo) is nfs_plugin.UNAVAILABLE
+        gvm.assert_not_called()
+        statvfs.assert_not_called()
+
+    def test_not_in_mount_table_is_not_found(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(nfs_plugin, "CONF", self._conf())
+        with (
+            patch.object(nfs_plugin, "probe_path", return_value=PublishPathState.PRESENT),
+            patch.object(nfs_plugin, "get_volume_mount", return_value=None),
+            pytest.raises(nfs_plugin.Abort) as excinfo,
+        ):
+            CsiNode().NodeGetVolumeStats(volume_id="vol-1", volume_path=str(tmp_path))
+        assert self._abort_code(excinfo) is nfs_plugin.NOT_FOUND
+
+    def test_hung_statvfs_returns_within_timeout(self, monkeypatch, tmp_path):
+        """statvfs stuck in the kernel: the RPC returns UNAVAILABLE after the bound."""
+        monkeypatch.setattr(nfs_plugin, "CONF", self._conf(mount_umount_timeout=10))
+        release = threading.Event()
+
+        def hung_statvfs(path):
+            release.wait(10)
+            raise AssertionError("statvfs should have been abandoned")
+
+        def fast_run_with_timeout(func, timeout, *args, **kwargs):
+            assert timeout == nfs_plugin.CONF.mount_umount_timeout
+            return run_with_timeout(func, 1, *args, **kwargs)
+
+        with (
+            patch.object(nfs_plugin, "probe_path", return_value=PublishPathState.PRESENT),
+            patch.object(nfs_plugin, "get_volume_mount", return_value=MagicMock()),
+            patch.object(nfs_plugin.os, "statvfs", side_effect=hung_statvfs),
+            patch.object(nfs_plugin, "run_with_timeout", side_effect=fast_run_with_timeout),
+        ):
+            started = time.monotonic()
+            with pytest.raises(nfs_plugin.Abort) as excinfo:
+                CsiNode().NodeGetVolumeStats(volume_id="vol-1", volume_path=str(tmp_path))
+            elapsed = time.monotonic() - started
+        release.set()
+
+        assert self._abort_code(excinfo) is nfs_plugin.UNAVAILABLE
+        assert elapsed < 5
+
+
+class TestNfsNodeExpandVolume:
+    """NodeExpandVolume must not stat the publish path."""
+
+    def test_mounted_returns_requested_capacity(self, monkeypatch):
+        monkeypatch.setattr(nfs_plugin, "CONF", SimpleNamespace(mount_umount_timeout=90))
+        capacity = SimpleNamespace(required_bytes=4096)
+        with (
+            patch.object(nfs_plugin, "get_volume_mount", return_value=MagicMock()),
+            patch("os.path.ismount", side_effect=AssertionError("ismount")),
+        ):
+            resp = CsiNode().NodeExpandVolume(volume_id="vol-1", volume_path="/mnt/vol", capacity_range=capacity)
+        assert resp.capacity_bytes == 4096
+
+    def test_not_mounted_is_not_found(self, monkeypatch):
+        monkeypatch.setattr(nfs_plugin, "CONF", SimpleNamespace(mount_umount_timeout=90))
+        with (
+            patch.object(nfs_plugin, "get_volume_mount", return_value=None),
+            pytest.raises(nfs_plugin.Abort) as excinfo,
+        ):
+            CsiNode().NodeExpandVolume(volume_id="vol-1", volume_path="/mnt/vol")
+        assert excinfo.value.args[0] is nfs_plugin.NOT_FOUND
+
+    def test_mount_table_timeout_is_unavailable(self, monkeypatch):
+        monkeypatch.setattr(nfs_plugin, "CONF", SimpleNamespace(mount_umount_timeout=90))
+        with (
+            patch.object(nfs_plugin, "get_volume_mount", side_effect=TimeoutError("stuck")),
+            patch("os.path.ismount", side_effect=AssertionError("ismount")),
+            pytest.raises(nfs_plugin.Abort) as excinfo,
+        ):
+            CsiNode().NodeExpandVolume(volume_id="vol-1", volume_path="/mnt/vol")
+        assert excinfo.value.args[0] is nfs_plugin.UNAVAILABLE
+
+
+class TestNfsNodePublishDoesNotStat:
+    """A dead publish path must fail from the mount table, before is_dir/exists."""
+
+    def test_mount_table_timeout_does_not_stat(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(nfs_plugin, "CONF", SimpleNamespace(mount_umount_timeout=1))
+        with (
+            patch.object(nfs_plugin, "resource_locked", return_value=nullcontext()),
+            patch.object(nfs_plugin, "_validate_capabilities"),
+            patch.object(nfs_plugin, "get_volume_mount", side_effect=TimeoutError("stuck")),
+            patch("os.path.isdir", side_effect=AssertionError("isdir")),
+            patch("os.path.exists", side_effect=AssertionError("exists")),
+            pytest.raises(nfs_plugin.Abort) as excinfo,
+        ):
+            CsiNode().NodePublishVolume(
+                volume_id="vol-1",
+                target_path=str(tmp_path),
+                exit_stack=ExitStack(),
+                mtls_manager=MagicMock(),
+                publish_context={"nfs_server_ip": "172.16.0.5", "export_path": "/export"},
+                volume_capability=MagicMock(),
+                volume_context={},
+            )
+        assert excinfo.value.args[0] is nfs_plugin.UNAVAILABLE
+
+
+def test_call_bounded_returns_before_hung_stat():
+    release = threading.Event()
+
+    def hang():
+        release.wait(10)
+        raise AssertionError("syscall should have been abandoned")
+
+    started = time.monotonic()
+    with pytest.raises(nfs_plugin.Abort) as excinfo:
+        nfs_plugin._call_bounded(hang, "stat of /mnt/vol", timeout=1)
+    elapsed = time.monotonic() - started
+    release.set()
+
+    assert excinfo.value.args[0] is nfs_plugin.UNAVAILABLE
+    assert elapsed < 5
+
+
+class TestBlockBrokenMount:
+    """Filesystem mounts on a dead NVMe target must not pin a gRPC worker."""
+
+    def _conf(self, monkeypatch):
+        monkeypatch.setattr(
+            block_plugin, "CONF",
+            SimpleNamespace(resolve_mount_symlinks=False, mount_umount_timeout=1),
+        )
+
+    def test_remove_path_refuses_timed_out_stat(self, monkeypatch, tmp_path):
+        self._conf(monkeypatch)
+        target = tmp_path / "publish"
+        target.mkdir()
+        with (
+            patch.object(block_plugin.MountInfo, "get_mount_by_destination", return_value=None),
+            patch.object(block_plugin, "probe_path", return_value=PublishPathState.TIMED_OUT),
+            pytest.raises(block_plugin.Abort) as excinfo,
+        ):
+            block_plugin.remove_path_if_not_mounted(str(target))
+        assert excinfo.value.args[0] is block_plugin.UNAVAILABLE
+
+    def test_remove_path_skips_missing(self, monkeypatch, tmp_path):
+        self._conf(monkeypatch)
+        with (
+            patch.object(block_plugin.MountInfo, "get_mount_by_destination", return_value=None),
+            patch.object(block_plugin, "probe_path", return_value=PublishPathState.MISSING),
+            patch("os.path.exists", side_effect=AssertionError("exists")),
+        ):
+            block_plugin.remove_path_if_not_mounted(str(tmp_path / "gone"))
+
+    def test_unpublish_skips_meta_when_path_is_dead(self, monkeypatch, tmp_path):
+        self._conf(monkeypatch)
+        with (
+            patch.object(block_plugin.MountInfo, "get_volume_mount_by_destination", return_value=None),
+            patch.object(block_plugin, "probe_path", return_value=PublishPathState.CORRUPTED),
+            patch.object(block_plugin, "umount_tmpfs") as umount_tmpfs,
+            patch.object(block_plugin, "remove_path_if_not_mounted") as remove,
+            patch("os.path.exists", side_effect=AssertionError("exists")),
+        ):
+            BlockNode().NodeUnpublishVolume(
+                volume_id="vol-1",
+                target_path=str(tmp_path),
+                luks_manager=MagicMock(),
+                exit_stack=ExitStack(),
+            )
+        umount_tmpfs.assert_called_once()
+        remove.assert_not_called()
+
+    def test_fs_stats_unavailable_without_statvfs(self, monkeypatch, tmp_path):
+        mount = SimpleNamespace(has_blockdev_root=False)
+        luks = MagicMock()
+        luks.luks_device_exists.return_value = False
+        with (
+            patch.object(block_plugin.MountInfo, "get_volume_mount_by_destination", return_value=mount),
+            patch.object(block_plugin, "probe_path", return_value=PublishPathState.TIMED_OUT),
+            patch.object(block_plugin.os, "statvfs", side_effect=AssertionError("statvfs")),
+            pytest.raises(block_plugin.Abort) as excinfo,
+        ):
+            BlockNode().NodeGetVolumeStats(
+                volume_id="vol-1", volume_path=str(tmp_path), luks_manager=luks,
+            )
+        assert excinfo.value.args[0] is block_plugin.UNAVAILABLE
+
+    def test_hung_statvfs_returns_within_timeout(self, monkeypatch, tmp_path):
+        self._conf(monkeypatch)
+        mount = SimpleNamespace(has_blockdev_root=False)
+        luks = MagicMock()
+        luks.luks_device_exists.return_value = False
+        release = threading.Event()
+
+        def hung_statvfs(path):
+            release.wait(10)
+            raise AssertionError("statvfs should have been abandoned")
+
+        def fast_run_with_timeout(func, timeout, *args, **kwargs):
+            assert timeout == block_plugin.CONF.mount_umount_timeout
+            return run_with_timeout(func, 1, *args, **kwargs)
+
+        with (
+            patch.object(block_plugin.MountInfo, "get_volume_mount_by_destination", return_value=mount),
+            patch.object(block_plugin, "probe_path", return_value=PublishPathState.PRESENT),
+            patch.object(block_plugin, "run_with_timeout", side_effect=fast_run_with_timeout),
+            patch("vast_csi.plugins.base.os.statvfs", side_effect=hung_statvfs),
+            pytest.raises(block_plugin.Abort) as excinfo,
+        ):
+            started = time.monotonic()
+            BlockNode().NodeGetVolumeStats(
+                volume_id="vol-1", volume_path=str(tmp_path), luks_manager=luks,
+            )
+        elapsed = time.monotonic() - started
+        release.set()
+        assert excinfo.value.args[0] is block_plugin.UNAVAILABLE
+        assert elapsed < 5

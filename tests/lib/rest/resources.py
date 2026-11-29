@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
-from easypy.bunch import Bunch
-from easypy.timing import wait
+from vast_csi.common.bunch import Bunch
+from vast_csi.common.timing import wait
 from plumbum import local
 
 from vast_csi.exceptions import ApiError
@@ -18,7 +18,7 @@ from vast_csi.session.resources import VastResource
 from vast_csi.utils import generate_ip_range
 
 from lib.constants import VIEW_POLICY_NAME, VIPPOOL_NAME
-from lib.logging import logger
+from vast_csi.logging import logger
 
 
 class TestRecord:
@@ -343,7 +343,7 @@ class TlsCertificate(TestResourceMixin, VastResource):
 class Cluster(TestResourceMixin, vms.Cluster):
     @property
     def is_loopback(self) -> bool:
-        """Loopback VAST exposes S3 on 9090 instead of 80."""
+        """Loopback VAST exposes S3 on HTTP :9090 instead of VIP :80/:443."""
         clusters = self.list()
         if not clusters:
             return False

@@ -10,7 +10,7 @@ Verifies that:
 import pytest
 from dogpile.cache import make_region
 from vast_csi.lru_cache import LRUMemoryBackend, cache_on_arguments
-from easypy.units import MINUTE
+from vast_csi.common.units import MINUTE
 
 
 class TestLRUMemoryBackend:

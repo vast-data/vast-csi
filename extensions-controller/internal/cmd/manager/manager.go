@@ -77,8 +77,8 @@ func RegisterCLIFlags(c *cobra.Command) {
 
 // RegisterFlags registers manager-specific flags with the cobra command.
 func RegisterFlags(c *cobra.Command, cfg *config.Config) {
-	c.PersistentFlags().BoolVar(&cfg.SSLVerify, "ssl-verify", false,
-		"If set, TLS certificates will be verified when connecting to the VAST cluster API.")
+	c.PersistentFlags().BoolVar(&cfg.SSLVerify, "ssl-verify", true,
+		"Verify TLS certificates when connecting to the VAST cluster API. Set false only for lab/self-signed setups without a CA bundle.")
 	c.PersistentFlags().StringVar(&cfg.HealthProbeBindAddress, "health-probe-bind-address", ":8081",
 		"The address the health probe endpoint binds to.")
 	c.PersistentFlags().StringVar(&cfg.MetricsBindAddress, "metrics-bind-address", "0",
@@ -93,7 +93,7 @@ func RegisterFlags(c *cobra.Command, cfg *config.Config) {
 
 // NewSharedManager creates a new SharedManager instance.
 // cfg must be the same Config pointer that RegisterFlags bound its flags to;
-// it is read lazily (in GetLogger) after cobra has parsed the command line.
+// it is read after cobra has parsed the command line (GetLogger / Start).
 func NewSharedManager(rootCmd *cobra.Command, cfg *config.Config) *SharedManager {
 	return &SharedManager{rootCmd: rootCmd, cfg: cfg}
 }

@@ -8,8 +8,11 @@ for testing purposes.
 import os
 import inspect
 from unittest.mock import create_autospec, Mock
-from easypy.bunch import Bunch
-from easypy.caching import cached_property
+from contextlib import contextmanager
+from functools import cached_property
+
+from vast_csi.common.bunch import Bunch
+
 from plumbum import cmd, local, ProcessExecutionError
 
 from ..logging import logger
@@ -49,6 +52,7 @@ class TestVmsSession(RESTSession):
         from unittest.mock import create_autospec, Mock
 
         super().__init__(config)
+        self.from_global_secret = False
         vms_session = VmsSession(config, *[None] * 7)
         own_attributres = dir(self)
         for resource in dir(vms_session):

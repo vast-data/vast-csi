@@ -6,15 +6,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 import pytest
-from easypy.bunch import Bunch
-from easypy.timing import Timer, wait
-from easypy.units import MINUTE
+from vast_csi.common.bunch import Bunch
+from vast_csi.common.timing import Timer, wait
+from vast_csi.common.units import MINUTE
 from plumbum.commands.processes import ProcessExecutionError
 
 from lib.builders.storage import PVCBuilder
 from lib.builders.workloads import PodBuilder
 from lib.constants import BUSYBOX_IMAGE, CSI_NAMESPACE
-from e2e.logging import logger
+from vast_csi.logging import logger
+
 
 WRITE_COMMAND = ["sh", "-c", "while true; do date -Iseconds >> /shared/$HOSTNAME; sleep 1; done"]
 CONCURRENT_VOLUME_COUNT = 3
@@ -35,7 +36,7 @@ def writer_has_data(k8s, pod_name: str, filename: str | None = None) -> bool:
     """True when the writer has a non-empty file. A missing file is False, not an error.
 
     ``kubectl exec ... test -s`` exits 1 when the file is absent; plumbum raises.
-    easypy ``wait()`` only retries ``PredicateNotSatisfied``, so that would abort
+    ``wait()`` only retries ``PredicateNotSatisfied``, so that would abort
     the wait on the first poll after the container becomes Ready.
     """
     path = f"{POD_MOUNT_PATH}/{filename or pod_name}"

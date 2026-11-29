@@ -4,11 +4,11 @@ from __future__ import annotations
 import random
 
 import pytest
-from easypy.random import random_nice_name
-from easypy.timing import Timer, timing
-from easypy.units import HOUR, MINUTE
+from lib.random_names import random_nice_name
+from vast_csi.common.timing import Timer, timing
+from vast_csi.common.units import HOUR, MINUTE
 
-from e2e.logging import visible
+from lib.logging import visible
 from e2e.test_suites.common import parallel
 from lib.builders.storage import PVCBuilder, StorageClassBuilder
 from lib.builders.workloads import PodBuilder

@@ -24,6 +24,7 @@ Templates are split by concern under `templates/`:
 - `_secrets.tpl` — secret lookup and existence checks
 - `_certs.tpl` — self-signed CA/leaf generation (reuse on upgrade)
 - `_utils.tpl` — nested values path utilities
+- `_scheduling.tpl` — control-plane/master nodeSelector + merged tolerations
 - `_csi.tpl`, `_vms-auth.tpl` — CSI/VMS fragments
 - `_resources.tpl` — named resource factories
 
@@ -108,6 +109,19 @@ material.
 - `vast.common.utils.getKeyFromList`: `dict "root" $ "keys" (list "path.one" "path.two")`.
   Returns the first key with a defined value, or the first key if none are defined
 
+## Scheduling
+
+Shared by public helm charts and operator CRD charts. Pass a scheduling
+*section* (e.g. `.Values.controller`) that has `runOnMaster`,
+`runOnControlPlane`, optional `nodeSelector`, optional `tolerations`. When
+either run-on flag is set, standard Exists/NoSchedule tolerations for
+control-plane and master roles are prepended (additive).
+
+- `vast.common.scheduling.fromSection`: section → `nodeSelector` + `tolerations`
+  keys (preferred; `| nindent N`)
+- `vast.common.scheduling.nodeSelector`: section → YAML map only
+- `vast.common.scheduling.tolerations`: section → YAML list only
+
 ## CSI and VMS fragments
 
 - `vast.common.csi.driverName`: root context, reads `.Values.csiDriverName`. Required, with
@@ -122,8 +136,10 @@ material.
   and plugin runtime settings
 - `vast.common.vmsAuth.volumes` / `vast.common.vmsAuth.volumeMounts`: root context, read
   `secretName`, `sslCert`, `sslCertsSecretName`, and `verifySsl`. The CA bundle secret is
-  derived by `vast.common.vmsAuth.caBundle`, and the conflicting-certificate and
-  `verifySsl` guards are enforced here
+  derived by `vast.common.vmsAuth.caBundle` (empty when `verifySsl` is false — chart CA
+  ignored). Conflicting `sslCert` + `sslCertsSecretName` still fails here
+- `vast.common.vmsAuth.caBundleSecret`: root context; emits `csi-vast-ca-bundle` via
+  `resource.sslSecret` when `sslCert` is set and `caBundle` resolves (verify on)
 - `vast.common.credSerde.volume` / `vast.common.credSerde.volumeMount`: root context, read
   `credSerializationSecret`
 

@@ -269,7 +269,7 @@ def revoke_bucket_access(
     vms_session,
     *,
     bucket_name: str,
-    account_id: str,
+    account_id: str | None,
     tenant_id: str,
 ):
     """Revoke a granted S3 access key.
@@ -278,9 +278,16 @@ def revoke_bucket_access(
     fall back to the managed owner (``bucket_name`` + ``tenant_id`` from COSI
     ``bucket_id``). Idempotent when the user or key is already gone.
 
+    Empty ``account_id`` (stock sidecar revoke before status.accountId is set)
+    is success no-op: do not wipe all keys on the managed owner — multiple
+    BucketAccesses can share that user. Sidecar then deletes the credentials
+    Secret; any orphan key is a soft leak, not live sibling breakage.
+
     External owners still need a live view; without it this path cannot resolve
     the owner name and treats a missing managed user as success.
     """
+    if not account_id:
+        return types.DriverRevokeBucketAccessResp()
     view = vms_session.views.one(bucket=bucket_name, fail_if_missing=False)
     if view:
         owner_name = view.bucket_owner or bucket_name

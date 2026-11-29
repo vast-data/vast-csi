@@ -51,8 +51,8 @@ type Config struct {
 	VolumeReplicationNameFormat      string `component:"replication"`
 	VolumeGroupReplicationNameFormat string `component:"replication"`
 
-	// SSL verification for VAST REST API calls (replication only)
-	SSLVerify bool `component:"replication"`
+	// SSL verification for VAST REST API calls (replication, webhook, server)
+	SSLVerify bool `component:"replication,webhook,server"`
 
 	// ApplyExistingPVCs, when true, injects the storageClass label (and the
 	// subsystem label for block StorageClasses) onto all existing PVCs whose

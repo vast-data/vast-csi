@@ -1,8 +1,8 @@
 import json
 from unittest.mock import patch, MagicMock
 import pytest
-from easypy.bunch import bunchify
-from easypy.collections import listify
+from vast_csi.common.bunch import bunchify
+from vast_csi.common.iterables import listify
 
 from vast_csi.block_utils import (
     get_connected_session,

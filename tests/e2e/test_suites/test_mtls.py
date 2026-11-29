@@ -3,10 +3,10 @@ import copy
 from datetime import datetime
 
 import pytest
-from easypy.bunch import Bunch
-from easypy.random import random_nice_name
-from easypy.timing import wait
-from easypy.units import MINUTE
+from vast_csi.common.bunch import Bunch
+from lib.random_names import random_nice_name
+from vast_csi.common.timing import wait
+from vast_csi.common.units import MINUTE
 from lib.builders.config import ConfigMapBuilder, SecretBuilder
 from lib.builders.helm.csi import VastCsiHelmValuesBuilder
 from lib.builders.storage import PVCBuilder, StorageClassBuilder
@@ -14,7 +14,7 @@ from lib.builders.workloads import StatefulSetBuilder
 from lib.constants import CSI_NAMESPACE, ROOT_EXPORT, VIPPOOL_NAME
 from lib.mtls import build_nfs_mtls_material, create_mgmt_secret_with_mtls
 
-from e2e.logging import logger
+from lib.logging import logger
 from e2e.test_suites.common import parse_iso_date, read_in_pod
 
 TLSHD_SIDECAR_MOUNT_PATH = "/etc/vast-tlshd"

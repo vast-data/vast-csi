@@ -1,23 +1,25 @@
 """Block / vastblock chart test bodies."""
+import json
 import re
 import time
 from datetime import datetime
 
 import pytest
-from easypy.bunch import Bunch
-from easypy.random import random_nice_name
-from easypy.timing import timing, wait
-from easypy.units import MINUTE
+from vast_csi.common.bunch import Bunch
+from lib.random_names import random_nice_name
+from vast_csi.common.timing import timing, wait
+from vast_csi.common.units import MINUTE
+
 
 from lib.constants import (
     BLOCK_SUBSYSTEM,
     BUSYBOX_IMAGE,
     MGMT_SECRET,
-    SNAPSHOT_CLASS,
+    BLOCK_SNAPSHOT_CLASS,
     VIPPOOL_NAME,
     block_storage_class,
 )
-from e2e.logging import logger
+from lib.logging import logger
 
 from lib.builders.storage import PVCBuilder, VolumeSnapshotBuilder
 from lib.builders.workloads import PodBuilder
@@ -186,18 +188,21 @@ def test_block_ephemeral_volumes(system, k8s):
     for fs_type in ("ext4", "xfs"):
         pod_name = f"ev-pod-{fs_type}-{suffix}"
         volume_group = f"ev-{fs_type}-{suffix}"
+        volume_attributes = {
+            "size": "1G",
+            "subsystem": BLOCK_SUBSYSTEM,
+            "vip_pool_name": VIPPOOL_NAME,
+            "volume_group": volume_group,
+        }
+        if fs_type == "xfs":
+            volume_attributes["format_options"] = json.dumps(["-i", "nrext64=0"])
         volume = {
             "name": "my-eph-vol",
             "csi": {
                 "driver": "block.csi.vastdata.com",
                 "fsType": fs_type,
                 "nodePublishSecretRef": {"name": MGMT_SECRET},
-                "volumeAttributes": {
-                    "size": "1G",
-                    "subsystem": BLOCK_SUBSYSTEM,
-                    "vip_pool_name": VIPPOOL_NAME,
-                    "volume_group": volume_group,
-                },
+                "volumeAttributes": volume_attributes,
             },
         }
         k8s.pods.create(
@@ -241,7 +246,7 @@ def test_block_snapshot_restore(system, k8s):
       - same-size restore  (2 Gi) — verifies data integrity
       - enlarged restore   (4 Gi) — verifies data integrity
     """
-    snap_class = SNAPSHOT_CLASS
+    snap_class = BLOCK_SNAPSHOT_CLASS
     source_size = "2Gi"
     expanded_size = "4Gi"
     suffix = random_nice_name(max_length=16)
@@ -343,7 +348,7 @@ def test_block_long_snapshot_name_truncates(system, k8s):
     src_pvc = f"snap-src-ext4-{suffix}"
     src_pod = f"snap-src-pod-ext4-{suffix}"
     sc = block_storage_class(fs_type="ext4")
-    snap_class = SNAPSHOT_CLASS
+    snap_class = BLOCK_SNAPSHOT_CLASS
 
     assert len(ns) + len(snap_name) + len("csi-") + 36 + 2 > 128
 
@@ -490,7 +495,7 @@ def test_block_xfs_concurrent(system, k8s):
               attach N reader pods simultaneously and verify data consistency.
     """
     storage_class = block_storage_class(fs_type="xfs")
-    snap_class = SNAPSHOT_CLASS
+    snap_class = BLOCK_SNAPSHOT_CLASS
     suffix = random_nice_name(max_length=20)
     n = CONCURRENT_VOLUME_COUNT
 

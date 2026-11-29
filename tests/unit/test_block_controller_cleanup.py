@@ -3,7 +3,7 @@ from contextlib import ExitStack
 from unittest.mock import MagicMock
 
 import pytest
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
 
 from vast_csi.plugins.block import BlockController
 import vast_csi.csi_types as types

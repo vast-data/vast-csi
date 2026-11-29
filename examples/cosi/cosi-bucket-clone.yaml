@@ -1,5 +1,9 @@
 # Writable COSI bucket clone: annotate BucketClaim (not BucketClass).
 # Permanent bucket-params webhook merges cosi.vastdata.com/* into Bucket.spec.parameters.
+# Cloning is opt-in: BucketClass must set allow_clones=true (Helm allowClones).
+# sourceBucket must name a driver-provisioned Bucket whose claim is in this
+# namespace, or whose claim lists this namespace in shareClonesWith.
+# Source and clone must use the same root_export (driver checks exact path).
 #
 apiVersion: objectstorage.k8s.io/v1alpha1
 kind: BucketClass
@@ -8,16 +12,19 @@ metadata:
 driverName: csi.vastdata.com
 deletionPolicy: Delete
 parameters:
-  root_export: /cosi/clones
+  root_export: /cosi
   vip_pool_name: vippool-1
   scheme: http
   view_policy: s3_default_policy
+  allow_clones: "true"
 ---
 apiVersion: objectstorage.k8s.io/v1alpha1
 kind: BucketClaim
 metadata:
   name: my-dev-clone
   annotations:
+    # Use the provisioned Bucket / S3 name (BucketClass name + claim UID).
+    # Source must live under this class root_export (same path layout as an empty bucket).
     cosi.vastdata.com/sourceBucket: prod-ml-training-dataset
     # Wait for GSS before CreateBucket returns (recommended for production clones).
     cosi.vastdata.com/blockingClones: "true"

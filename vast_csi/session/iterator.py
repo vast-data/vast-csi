@@ -6,7 +6,7 @@ complexity for VAST API resources.
 """
 
 import urllib.parse
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
 from vast_csi.logging import logger
 
 

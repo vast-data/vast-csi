@@ -17,8 +17,8 @@ from __future__ import annotations
 import copy
 from typing import Any, Optional, Self
 
-from easypy.bunch import Bunch
-from easypy.random import random_nice_name
+from vast_csi.common.bunch import Bunch
+from lib.random_names import random_nice_name
 
 
 def resource_name(kind: str, name: Optional[str] = None, *, max_length: int = 63) -> str:

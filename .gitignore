@@ -177,6 +177,11 @@ __pycache__/*
 /charts/vastcsi-operator/crd-charts/*/charts/vast-common-*.tgz
 
 .cursor/*
+# Ship BugBot review config (Cursor ignores the rest of .cursor/)
+!.cursor/BUGBOT.md
+!.cursor/config/
+!.cursor/config/bugbot.yaml
+
 
 # Local test scripts (not for repo)
 local_tests/

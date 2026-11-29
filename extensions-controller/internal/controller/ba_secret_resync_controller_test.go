@@ -11,7 +11,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
 	objectstoragev1alpha1 "sigs.k8s.io/container-object-storage-interface/client/apis/objectstorage/v1alpha1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -46,10 +45,11 @@ func newFakeResyncClient(t *testing.T, objs ...client.Object) client.Client {
 		Build()
 }
 
-func newResyncReconciler(c client.Client) *BucketAccessSecretResyncReconciler {
+func newResyncReconciler(t *testing.T, c client.Client) *BucketAccessSecretResyncReconciler {
+	t.Helper()
 	return &BucketAccessSecretResyncReconciler{
-		K8s:      k8s_client.NewK8sClient(c, zap.NewNop()),
-		Recorder: record.NewFakeRecorder(32),
+		K8s:    k8s_client.NewK8sClient(c, zap.NewNop()),
+		Events: newTestEventReporter(t),
 	}
 }
 
@@ -114,7 +114,7 @@ func TestResync_mismatch_deletesSecretAndClearsStatus(t *testing.T) {
 	sec := makeCredSecret("creds", ns, bucketInfoWithName("bucket-old"))
 
 	c := newFakeResyncClient(t, claim, ba, sec)
-	r := newResyncReconciler(c)
+	r := newResyncReconciler(t, c)
 
 	res := reconcileResync(t, r, ba)
 	if res.RequeueAfter != 0 {
@@ -142,7 +142,7 @@ func TestResync_mismatch_clearsFinalizerThenDeletes(t *testing.T) {
 	sec.Finalizers = []string{cosi.SecretProtectionFinalizer}
 
 	c := newFakeResyncClient(t, claim, ba, sec)
-	r := newResyncReconciler(c)
+	r := newResyncReconciler(t, c)
 
 	_ = reconcileResync(t, r, ba)
 	_, err := getSecret(t, c, ns, "creds")
@@ -172,17 +172,14 @@ func TestResync_secretMissingWhileGranted_clearsStatusAndFlat(t *testing.T) {
 		).
 		WithObjects(claim, ba, creds).
 		Build()
-	flat := &CredentialsFlattenerReconciler{
-		Client:   c,
-		Scheme:   scheme,
-		Recorder: record.NewFakeRecorder(32),
-	}
+	flat := newReconciler(t, c)
+	flat.Scheme = scheme
 	reconcileBA(t, flat, ba)
 	if err := c.Delete(context.Background(), creds); err != nil {
 		t.Fatalf("delete creds to simulate half-poke: %v", err)
 	}
 
-	_ = reconcileResync(t, newResyncReconciler(c), ba)
+	_ = reconcileResync(t, newResyncReconciler(t, c), ba)
 	if _, err := getSecret(t, c, ns, "creds-flat"); !apierrors.IsNotFound(err) {
 		t.Fatalf("stale flat secret should be deleted, err=%v", err)
 	}
@@ -202,7 +199,7 @@ func TestResync_match_noop(t *testing.T) {
 	sec := makeCredSecret("creds", ns, goodBucketInfo)
 
 	c := newFakeResyncClient(t, claim, ba, sec)
-	r := newResyncReconciler(c)
+	r := newResyncReconciler(t, c)
 
 	res := reconcileResync(t, r, ba)
 	if res.RequeueAfter != 0 {
@@ -224,7 +221,7 @@ func TestResync_claimNotReady_noop(t *testing.T) {
 	sec := makeCredSecret("creds", ns, bucketInfoWithName("bucket-old"))
 
 	c := newFakeResyncClient(t, claim, ba, sec)
-	r := newResyncReconciler(c)
+	r := newResyncReconciler(t, c)
 
 	_ = reconcileResync(t, r, ba)
 	if _, err := getSecret(t, c, ns, "creds"); err != nil {
@@ -243,7 +240,7 @@ func TestResync_notGranted_noop(t *testing.T) {
 	sec := makeCredSecret("creds", ns, bucketInfoWithName("bucket-old"))
 
 	c := newFakeResyncClient(t, claim, ba, sec)
-	r := newResyncReconciler(c)
+	r := newResyncReconciler(t, c)
 
 	_ = reconcileResync(t, r, ba)
 	if _, err := getSecret(t, c, ns, "creds"); err != nil {
@@ -258,7 +255,7 @@ func TestResync_unparseableBucketInfo_noop(t *testing.T) {
 	sec := makeCredSecret("creds", ns, `garbage`)
 
 	c := newFakeResyncClient(t, claim, ba, sec)
-	r := newResyncReconciler(c)
+	r := newResyncReconciler(t, c)
 
 	_ = reconcileResync(t, r, ba)
 	if _, err := getSecret(t, c, ns, "creds"); err != nil {
@@ -291,12 +288,9 @@ func TestResync_thenFlattener_deletesFlatThenRebuilds(t *testing.T) {
 		).
 		WithObjects(claim, ba, creds).
 		Build()
-	resync := newResyncReconciler(c)
-	flat := &CredentialsFlattenerReconciler{
-		Client:   c,
-		Scheme:   scheme,
-		Recorder: record.NewFakeRecorder(32),
-	}
+	resync := newResyncReconciler(t, c)
+	flat := newReconciler(t, c)
+	flat.Scheme = scheme
 
 	reconcileBA(t, flat, ba)
 	if _, err := getCM(t, c, ns, "creds-flat"); err != nil {

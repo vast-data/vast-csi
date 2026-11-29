@@ -26,8 +26,11 @@ sslCert: ""
 # sslCertsSecretName secret and sslCert option in values.yaml are mutually exclusive. Make sure to use only one of them.
 # NOTE: This field is backwards compatibility purposes only, and should not be used otherwise
 sslCertsSecretName: ""
-# Set true to enable certificate validity test
-verifySsl: false
+# Verify VMS TLS certificates (driver X_CSI_ENABLE_VMS_SSL_VERIFICATION).
+# Self-signed VMS needs sslCert / sslCertsSecretName / credentials ssl_cert, or set false.
+# With verify on and no custom CA, system trust is used; untrusted VMS fails at runtime TLS (not helm install).
+# Chart CA and credentials/SC ssl_cert are ignored when verifySsl is false.
+verifySsl: true
 # (Block driver only) If set to true, the CSI driver will automatically prune (delete) VAST host
 # entries (NQNs) when they are no longer in use by any PVCs on the corresponding
 # Kubernetes node. This prevents "host sprawl" from unused auto-generated NQNs.
@@ -46,7 +49,8 @@ hostNamePrefix: ""
 # and an error will be returned. This prevents the driver from getting stuck indefinitely
 # due to network issues or unresponsive storage.
 mountUmountTimeout: 90
-# When true, a umount that times out is retried with lazy unmount (-l).
+# When true, a timed-out umount is retried with lazy unmount (-l).
+# NFS: also on umount failure (e.g. EBUSY). Block: timeout only.
 forceLazyUmountOnTimeout: true
 # Secret that encrypts EV credentials. Must contain a `key` field.
 # Empty: store credentials as plaintext JSON.
@@ -68,6 +72,10 @@ resolveMountSymlinks: false
 # to enforce read-only semantics at the OS level.
 # Default: false (ROX is disabled for block filesystem volumes)
 allowROManyBlockFsMode: false
+# (Block driver only) Let kubelet pass an SELinux mount context to the block plugin
+# instead of recursively relabeling volume contents. Enable on SELinux-enforcing
+# clusters such as OpenShift so read-only filesystem volumes can be mounted.
+seLinuxMount: false
 
 ####################
 # DELETE VOLUMES
@@ -127,6 +135,10 @@ truncateSnapshotName: 128
 # http/https ports are not open.
 attachRequired: true
 
+# When true (default), CSI-inline EV requires nodePublishSecretRef and rejects
+# attach-to-existing volumeAttributes. false = legacy (reopens the trust hole).
+inlineEphemeralStrictTrust: true
+
 # Enable VAST asynchronous replication for volumes provisioned by this driver.
 # Registers the replication plugin with the cluster VastExtensionsManager (must be
 # installed once per cluster before enabling this on any driver).
@@ -180,8 +192,10 @@ image:
 
 controller:
   # runOnMaster flag indicated if CSI Controller should be run on master.
+  # Also adds standard master/control-plane NoSchedule tolerations (merged with tolerations below).
   runOnMaster: false
   # runOnControlPlane flag indicated if CSI Controller should be run on control plane node.
+  # Also adds standard control-plane/master NoSchedule tolerations (merged with tolerations below).
   runOnControlPlane: false
   # determine how DNS (Domain Name System) resolution should be handled within Pod.
   # available values: Default, ClusterFirstWithHostNet, ClusterFirst
@@ -191,7 +205,8 @@ controller:
   # your cluster.
   #  https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodeselector.
   nodeSelector: {}
-  # If specified, the pod's tolerations
+  # Extra pod tolerations. When runOnControlPlane or runOnMaster is true, the chart
+  # also prepends the standard control-plane and master NoSchedule tolerations.
   # https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/
   tolerations: []
   # Allows to specify which nodes your pod is eligible to be scheduled based on labels on pods that are already running on the node.
@@ -332,10 +347,17 @@ node:
       - statd
       - rpcbind
     # tlshd.conf and TLS truststore overrides for csi-nfs-services (see vastcsi values).
-    # When configMap and certificates.secretName are both set, tlshd runs in the sidecar only
-    # (mounted ConfigMap/Secret take precedence over host tlshd).
+    # When configMap and certificates.secretName are both set, sidecar tlshd starts
+    # with the mounted ConfigMap/Secret. Host tlshd must be stopped/disabled on the
+    # node first (kernel handshake is node-global; a host agent would win otherwise).
     # The ConfigMap's [authenticate] keyrings= list must include "vastcsi", the
     # keyring the driver loads NFS client certs into; the sidecar refuses to start otherwise.
+    #
+    # WARNING (mTLS + these overrides): do not run a mixed cluster where some
+    # CSI nodes still have host tlshd active and others do not. Stop and disable
+    # host tlshd on every worker that runs the CSI node DaemonSet before enabling
+    # overrides (sidecar refuses to start if host tlshd is still running). Nodes
+    # without overrides may still mix host vs sidecar tlshd as before.
     tlshd:
       configMap: ""
       certificates:

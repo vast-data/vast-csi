@@ -32,6 +32,13 @@ service VastExtensions {
   // If those parameters are absent, returns an empty secrets map so the driver
   // can fall back to chart-mounted /opt/vms-auth.
   rpc ResolveCOSIBucketAuth(ResolveCOSIBucketAuthRequest) returns (ResolveSecretResponse);
+
+  // ClearCOSIBucketFinalizer strips stock COSI protection finalizers from the
+  // Bucket CR after DriverDeleteBucket has cleaned the backend. Used so a
+  // conflict / missing BucketClaim in objectstorage-sidecar cannot leave the
+  // Bucket Terminating with bucket-protection stuck.
+  rpc ClearCOSIBucketFinalizer(ClearCOSIBucketFinalizerRequest)
+      returns (ClearCOSIBucketFinalizerResponse);
 }
 
 // ---------------------------------------------------------------------------
@@ -118,3 +125,10 @@ message ResolveCOSIBucketAuthRequest {
   // bucket_id is the COSI driver bucket identifier (Bucket.status.bucketID).
   string bucket_id = 1;
 }
+
+message ClearCOSIBucketFinalizerRequest {
+  // bucket_id is the COSI driver bucket identifier (Bucket.status.bucketID).
+  string bucket_id = 1;
+}
+
+message ClearCOSIBucketFinalizerResponse {}

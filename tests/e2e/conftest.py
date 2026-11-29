@@ -17,7 +17,8 @@ from lib.k8s.resource_sampler import (
     ResourceLimitExceeded,
     ResourceSampler,
 )
-from e2e.logging import logger, progress, visible
+from lib.logging import logger, progress, visible
+
 from lib.rest.session import session_from_env
 
 

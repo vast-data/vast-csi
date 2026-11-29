@@ -1,20 +1,27 @@
+import enum
 import socket
+from functools import cached_property
 
 from plumbum import local
 from plumbum.typed_env import TypedEnv
 
-from easypy.tokens import (
-    Token,
-    CONTROLLER_AND_NODE,
-    CONTROLLER,
-    NODE,
-)
 from .exceptions import LookupFieldError
 
-from easypy.caching import cached_property
-from easypy.timing import Timer
-from easypy.units import HOUR, MINUTE
-from easypy.bunch import Bunch
+from vast_csi.common.timing import Timer
+from vast_csi.common.units import HOUR, MINUTE
+from vast_csi.common.bunch import Bunch
+
+
+class Mode(str, enum.Enum):
+    CONTROLLER_AND_NODE = "controller_and_node"
+    CONTROLLER = "controller"
+    NODE = "node"
+
+    def __str__(self):
+        return self.value
+
+
+CONTROLLER_AND_NODE, CONTROLLER, NODE = Mode.CONTROLLER_AND_NODE, Mode.CONTROLLER, Mode.NODE
 
 
 class Config(TypedEnv):
@@ -40,10 +47,11 @@ class Config(TypedEnv):
     sanity_test_nfs_export = Path("X_CSI_NFS_EXPORT", default=local.path("/k8s"))
 
     log_level = TypedEnv.Str("X_CSI_LOG_LEVEL", default="info")
+    log_format = TypedEnv.Str("X_CSI_LOG_FORMAT", default="console")  # console | json
     csi_sanity_test = TypedEnv.Bool("X_CSI_SANITY_TEST", default=False)
     node_id = TypedEnv.Str("X_CSI_NODE_ID", default=socket.getfqdn())
 
-    ssl_verify = TypedEnv.Bool("X_CSI_ENABLE_VMS_SSL_VERIFICATION", default=False)
+    ssl_verify = TypedEnv.Bool("X_CSI_ENABLE_VMS_SSL_VERIFICATION", default=True)
     truncate_volume_name = TypedEnv.Int("X_CSI_TRUNCATE_VOLUME_NAME", default=None)
     truncate_snapshot_name = TypedEnv.Int("X_CSI_TRUNCATE_SNAPSHOT_NAME", default=None)
     worker_threads = TypedEnv.Int("X_CSI_WORKER_THREADS", default=10)
@@ -170,12 +178,18 @@ class Config(TypedEnv):
 
     unmount_attempts = TypedEnv.Int("X_CSI_UNMOUNT_ATTEMPTS", default=10)
     fallback_to_deser = TypedEnv.Bool("X_CSI_FALLBACK_TO_DESER", default=False)
+    # CSI-inline EV: require nodePublishSecretRef + ban attach attrs (bucket_name/schema/export_path).
+    # Default true (secure). false = legacy pre-fix behavior (reopens the inline-EV trust hole).
+    inline_ephemeral_strict_trust = TypedEnv.Bool(
+        "X_CSI_INLINE_EPHEMERAL_STRICT_TRUST", default=True
+    )
 
     @property
     def mode(self):
-        mode = Token(self._mode.upper())
-        assert mode in {CONTROLLER_AND_NODE, CONTROLLER, NODE}, f"invalid mode: {mode}"
-        return mode
+        try:
+            return Mode(self._mode.strip("<>").lower())
+        except ValueError:
+            raise ValueError(f"invalid X_CSI_MODE: {self._mode!r}") from None
 
     @property
     def endpoint(self):

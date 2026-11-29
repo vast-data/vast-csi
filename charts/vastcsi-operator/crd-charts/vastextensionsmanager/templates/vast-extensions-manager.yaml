@@ -62,6 +62,7 @@ spec:
             - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=0
+            - --ssl-verify={{ .Values.verifySsl }}
 {{- if .Values.replication.devLogging }}
             - --dev-logging
 {{- end }}
@@ -104,6 +105,7 @@ spec:
             - name: webhook-tls
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
+{{- include "vast.common.vmsAuth.caVolumeMounts" . | indent 12 }}
           resources: {{- toYaml $ctrl.resources.extensionsWebhook | nindent 12 }}
         - name: extensions-manager
           image: {{ include "vastextensionsmanager.vastExtensionControllerImage" . }}
@@ -111,6 +113,7 @@ spec:
           args:
             - --health-probe-bind-address=:8082
             - --metrics-bind-address=0
+            - --ssl-verify={{ .Values.verifySsl }}
 {{- if .Values.replication.devLogging }}
             - --dev-logging
 {{- end }}
@@ -144,26 +147,14 @@ spec:
             - name: extensions-grpc-tls
               mountPath: /tmp/extensions-grpc-certs
               readOnly: true
+{{- include "vast.common.vmsAuth.caVolumeMounts" . | indent 12 }}
           resources: {{- toYaml $ctrl.resources.extensionsManager | nindent 12 }}
       dnsPolicy: {{ $ctrl.dnsPolicy }}
-{{- if or $ctrl.runOnMaster $ctrl.runOnControlPlane $ctrl.nodeSelector }}
-      nodeSelector:
-{{- if $ctrl.runOnMaster }}
-        node-role.kubernetes.io/master: ""
-{{- end }}
-{{- if $ctrl.runOnControlPlane }}
-        node-role.kubernetes.io/control-plane: ""
-{{- end }}
-{{- if $ctrl.nodeSelector }}
-{{- toYaml $ctrl.nodeSelector | nindent 8 }}
-{{- end }}
-{{- end }}
-{{- with $ctrl.priorityClassName }}
+{{- include "vast.common.scheduling.fromSection" $ctrl | nindent 6 }}
+{{ with $ctrl.priorityClassName }}
       priorityClassName: {{ . }}
 {{- end }}
       serviceAccountName: {{ .Release.Name }}-vast-extensions-manager-sa
-      tolerations:
-{{ toYaml $ctrl.tolerations | indent 8 }}
       volumes:
         - name: webhook-tls
           secret:
@@ -171,3 +162,4 @@ spec:
         - name: extensions-grpc-tls
           secret:
             secretName: {{ include "vastextensionsmanager.grpcTLSSecretName" . }}
+{{- include "vast.common.vmsAuth.volumes" . | indent 8 }}

@@ -3,15 +3,15 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from easypy.bunch import Bunch
-from easypy.random import random_nice_name
-from easypy.timing import wait
-from easypy.units import MINUTE
+from vast_csi.common.bunch import Bunch
+from lib.random_names import random_nice_name
+from vast_csi.common.timing import wait
+from vast_csi.common.units import MINUTE
 
 from lib.builders.base import resource_name
 from lib.constants import BUSYBOX_IMAGE, CSI_NAMESPACE
 from lib.k8s._base import KubernetesResource
-from lib.logging import logger
+from vast_csi.logging import logger
 
 CSI_NODE_APP_LABEL = "app=csi-vast-node"
 CSI_PLUGIN_CONTAINER = "csi-vast-plugin"

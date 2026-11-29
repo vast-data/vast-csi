@@ -228,6 +228,10 @@ def test_capability_mount_flags(volume_capabilities):
 def test_empty_capabilities():
     capabilities = cap_lib.Capabilities(capabilities=[])
     assert capabilities
+    # Empty set must not be vacuously RO (all([]) is True in Python).
+    assert capabilities.ro_mode is False
+    assert capabilities.rw_mode is True
+    assert capabilities.is_readonly is False
 
 
 def test_capabilities_json(volume_capabilities):

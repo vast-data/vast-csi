@@ -68,6 +68,7 @@ spec:
         args:
         - --health-probe-bind-address=:8081
         - --metrics-bind-address={{ $ext.metricsBindAddress | default "0" }}
+        - --ssl-verify={{ .Values.verifySsl }}
 {{- if $ext.devLogging }}
         # =true required: bare --dev-logging makes namespace argv splitter swallow the next token.
         - --dev-logging=true
@@ -115,6 +116,7 @@ spec:
           readOnly: true
         - name: extensions-dir
           mountPath: /var/run/vast-extensions
+{{- include "vast.common.vmsAuth.caVolumeMounts" . | indent 8 }}
         resources: {{- toYaml .Values.cosiplugin.resources.extensionsManager | nindent 10 }}
       dnsPolicy: {{ .Values.cosiplugin.dnsPolicy }}
       nodeSelector:

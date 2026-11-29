@@ -6,6 +6,7 @@ stages:
   - build
   - security
   - test
+  - orion_test
   - deploy
   - redhat
   - operatorhub
@@ -19,18 +20,16 @@ variables:
   DOCKER_REGISTRY: ${AWS_ACCOUNT_ID}.dkr.ecr.eu-west-1.amazonaws.com
   IMAGE_NAME: ${AWS_ACCOUNT_ID}.dkr.ecr.eu-west-1.amazonaws.com/dev/vast-csi:${CI_PIPELINE_ID}
   # source: packaging/base.Dockerfile
-  BASE_IMAGE_NAME: ${AWS_ACCOUNT_ID}.dkr.ecr.eu-west-1.amazonaws.com/dev/vast-csi-base:2026-09-23
+  BASE_IMAGE_NAME: ${AWS_ACCOUNT_ID}.dkr.ecr.eu-west-1.amazonaws.com/dev/vast-csi-base:2026-11-17-40bfd50f
   # source: packaging/operator-base.Dockerfile
-  OPERATOR_BASE_IMAGE_NAME: ${AWS_ACCOUNT_ID}.dkr.ecr.eu-west-1.amazonaws.com/dev/vast-csi-operator-base:2026-09-24
-  ORION_BRANCH: comet/master
-  # Pin the Docker client API version
+  OPERATOR_BASE_IMAGE_NAME: ${AWS_ACCOUNT_ID}.dkr.ecr.eu-west-1.amazonaws.com/dev/vast-csi-operator-base:2026-11-24-6f372682  # Pin the Docker client API version
   DOCKER_API_VERSION: "1.41"
 
 
 build_csi_base:
   stage: build_base
   script: |
-    export IMAGE_TAG=${DOCKER_REGISTRY}/dev/vast-csi-base:$(date +"%Y-%m-%d")
+    export IMAGE_TAG=${DOCKER_REGISTRY}/dev/vast-csi-base:$(date +"%Y-%m-%d")-${CI_COMMIT_SHORT_SHA}
     export DOCKERFILE=base.Dockerfile
     make build_image
     echo "Image $IMAGE_TAG has been built and pushed to the registry. You can now specify it as base image in .gitlab-ci.yml"
@@ -42,7 +41,7 @@ build_csi_base:
 build_operator_base:
   stage: build_base
   script: |
-    export IMAGE_TAG=${DOCKER_REGISTRY}/dev/vast-csi-operator-base:$(date +"%Y-%m-%d")
+    export IMAGE_TAG=${DOCKER_REGISTRY}/dev/vast-csi-operator-base:$(date +"%Y-%m-%d")-${CI_COMMIT_SHORT_SHA}
     export DOCKERFILE=operator-base.Dockerfile
     make build_image
     echo "Image $IMAGE_TAG has been built and pushed to the registry. You can now specify it as OPERATOR_BASE_IMAGE_NAME in .gitlab-ci.yml"
@@ -67,7 +66,7 @@ build_csi:
     export CACHE_FROM=vast-csi:latest
     make build_image
     make run_csi_sanity
-    
+
     docker run $IMAGE_TAG test
     docker run $IMAGE_TAG system_info
     docker tag  $IMAGE_TAG $LATEST
@@ -87,16 +86,18 @@ build_csi_operator:
     set -x
     docker login -u ${RH_DOCKER_USER} -p ${RH_DOCKER_PASSWORD} registry.redhat.io
     export PIPE=${CI_PIPELINE_ID}
+    export IMG=${DOCKER_REGISTRY}/dev/vast-csi
+    export OPERATOR_TAG=${CI_PIPELINE_ID}-operator
     make operator-chart-deps
     make operator-build
+    export IMAGE_TAG=${IMG}:${OPERATOR_TAG}
+    make verify-operator-image
     make operator-push
     # Build bundle like update_operators_redhat (digest-pinned, PIPE=null) but keep
     # IMG_PULL_SECRET so ECR private pulls work (production sets it to null).
     export PIPE=null
-    export IMG=${DOCKER_REGISTRY}/dev/vast-csi
     export CSI_PLUGIN_IMG=${IMG}
     export EXTENSIONS_IMG=${IMG}
-    export OPERATOR_TAG=${CI_PIPELINE_ID}-operator
     export CSI_TAG=${CI_PIPELINE_ID}
     export EXTENSIONS_TAG=${CI_PIPELINE_ID}-extensions
     export OPERATOR_BUNDLE_TAG=${CI_PIPELINE_ID}-operator-bundle
@@ -161,58 +162,51 @@ vulnerability_scan:
     - vast-dev-builder
 
 
-.common_vars: &common_vars
-  INSTALL_IMAGE: "prev_version"
-  VAST_upgrade_to: $INSTALL_IMAGE
-  VAST_COMET__KWARG: csi_plugin_version=${CI_PIPELINE_ID}
-  TRIGGER: "lb_csi_sanity [from-upstream]"
-
-
-.test_csi: &test_csi
-  stage: test
+.orion_upstream:
+  stage: orion_test
+  when: manual
+  needs:
+    - job: build_csi
+  inherit:
+    default: false
+    variables: false
+  variables:
+    IMAGE: ""
+    VAST_CSI_BRANCH: "${CI_COMMIT_REF_NAME}"
+    VAST_SUT_PIPELINE: "${CI_PIPELINE_ID}"
+    VAST_SUT_BUILD: "${CI_COMMIT_SHA}"
+    VAST_PROJECT_NAME: VCSI
   trigger:
     project: dev/orion
-    branch: $ORION_BRANCH
+    branch: QP/Q/vast-csi/comet
     strategy: depend
+    forward:
+      pipeline_variables: true
   allow_failure: true
-  variables: *common_vars
 
-
-test_csi_multicluster [latest]:
-  <<: *test_csi
-  when: manual
-  variables:
-    <<: *common_vars
-    NUM_SYSTEMS: 2
-
-
-test_csi_functional:
-  stage: test
-  when: manual
-  trigger:
-    project: dev/orion
-    branch: $ORION_BRANCH
-    strategy: depend
-  allow_failure: true
-  variables:
-    <<: *common_vars
-    TRIGGER: "test_csi_functional [from-upstream]"
-
-
-test_csi:
-  <<: *test_csi
-  when: manual
-  allow_failure: true
-  except: null
+test_csi_nfs:
+  extends: .orion_upstream
   parallel:
     matrix:
-      - INSTALL_IMAGE: "4.5"
-      - INSTALL_IMAGE: "4.6"
-      - INSTALL_IMAGE: "4.7"
-      - INSTALL_IMAGE: "5.0"
-      - INSTALL_IMAGE: "5.1"
-      - INSTALL_IMAGE: "prev_version"
-      - INSTALL_IMAGE: "latest"
+      - INSTALL_IMAGE: ["5.5"]
+  variables:
+    CI_JOBS: "lb_csi_nfs_sanity"
+
+test_csi_block:
+  extends: .orion_upstream
+  parallel:
+    matrix:
+      - INSTALL_IMAGE: ["5.5"]
+  variables:
+    CI_JOBS: "lb_csi_block_sanity"
+
+test_csi_cosi:
+  extends: .orion_upstream
+  parallel:
+    matrix:
+      - INSTALL_IMAGE: ["5.5"]
+  variables:
+    CI_JOBS: "lb_csi_cosi_sanity"
 
 
 update_dockerhub [prod]: &update_dockerhub
@@ -229,9 +223,9 @@ update_dockerhub [prod]: &update_dockerhub
     docker login -u ${DOCKER_USER} -p ${DOCKER_PASSWORD} $DOCKER_HUB
     docker login -u ${RH_DOCKER_USER} -p ${RH_DOCKER_PASSWORD} registry.redhat.io
     export PUSH_ON_SUCCESS=true
-    
+
     export DOCKERFILE=Dockerfile
-    
+
      # Publish CSI Driver image
     export IMAGE_TAG=docker.io/vastdataorg/csi:${VERSION}
     make build_image
@@ -350,11 +344,15 @@ update_dockerhub_operator_only [prod]: &update_dockerhub_operator_only
     docker login -u ${RH_DOCKER_USER} -p ${RH_DOCKER_PASSWORD} registry.redhat.io
     export PUSH_ON_SUCCESS=true
     export DOCKERFILE=operator.Dockerfile
+    # Vendor vast-common into crd-charts (also enforced by packaging/build_image.sh for operator.Dockerfile)
+    make operator-chart-deps
 
     export IMAGE_TAG=docker.io/vastdataorg/csi:${VERSION}-operator
     make build_image
+    make verify-operator-image
     export IMAGE_TAG=${DOCKER_REGISTRY}/dev/vast-csi:${VERSION}-operator
     make build_image
+    make verify-operator-image
   after_script:
   - docker logout $DOCKER_HUB
   when: manual
@@ -397,15 +395,16 @@ update_github [prod]:  &update_github
       (from $CI_COMMIT_SHA)"
 
     git tag -f $VERSION
-    git push -f --tags github HEAD:$TARGET_BRANCH
-    
+    # Explicit refs/heads/ — bare HEAD:$TARGET_BRANCH fails when branch+tag share the same name
+    git push -f --tags github HEAD:refs/heads/$TARGET_BRANCH
+
     if ! $BETA; then
       export CURRENT_DEFAULT_BRANCH=$(gh repo view --json defaultBranchRef --jq '.defaultBranchRef.name')
       export NEW_DEFAULT_BRANCH=$TARGET_BRANCH
       if ! make compare_versions; then
         echo "Updating default branch $CURRENT_DEFAULT_BRANCH -> $NEW_DEFAULT_BRANCH"
         gh repo edit --default-branch $NEW_DEFAULT_BRANCH
-      fi   
+      fi
     fi
 
   when: manual
@@ -431,11 +430,11 @@ update_github [hotfix]:
     [[ "$VERSION" != v* ]] && VERSION="v${VERSION}"
     TARGET_BRANCH=$CI_COMMIT_REF_NAME
     echo "Publishing hotfix version: ${VERSION} to branch: ${TARGET_BRANCH}"
-    
+
     git remote -v
     git remote add github git@github.com:vast-data/vast-csi.git || true
     git fetch github $TARGET_BRANCH || true  # Fetch if branch exists, ignore if it doesn't
-    
+
     # Check if remote branch exists
     if git ls-remote --heads github $TARGET_BRANCH | grep -q $TARGET_BRANCH; then
       git checkout -B $TARGET_BRANCH FETCH_HEAD
@@ -443,15 +442,16 @@ update_github [hotfix]:
       # Create new branch from current commit
       git checkout -B $TARGET_BRANCH
     fi
-    
+
     git checkout $CI_COMMIT_SHA -- .
     git commit -am "VAST Data CSI Plugin - Hotfix $VERSION
 
       (from $CI_COMMIT_SHA)"
 
     git tag -f $VERSION
-    git push -f --tags github HEAD:$TARGET_BRANCH
-    
+    # Explicit refs/heads/ — bare HEAD:$TARGET_BRANCH fails when branch+tag share the same name
+    git push -f --tags github HEAD:refs/heads/$TARGET_BRANCH
+
     echo "Successfully published hotfix ${VERSION}"
   when: manual
   tags:
@@ -459,7 +459,7 @@ update_github [hotfix]:
 
 
 mark_stable:
-  image: 
+  image:
     name: amazon/aws-cli
     entrypoint: [""]
   stage: deploy
@@ -486,13 +486,17 @@ publish_image_redhat:
     export DOCKERFILE=Dockerfile
     make build_image
     make run_preflight
-    
+
     # Publish CSI Operator image
     export PROJECT_ID=66e6d0dd49f52e86c9d56b1c
     echo "${CSI_OPERATOR_REGISTRY_KEY}" | docker login -u "redhat-isv-containers+${PROJECT_ID}-robot" --password-stdin quay.io
     export IMAGE_TAG="quay.io/redhat-isv-containers/${PROJECT_ID}:${VERSION}"
     export DOCKERFILE=operator.Dockerfile
+    # Vendor vast-common into crd-charts (also enforced by packaging/build_image.sh for operator.Dockerfile)
+    make operator-chart-deps
     make build_image
+    # Fail publish if the image still lacks vast-common or does not helm-render
+    make verify-operator-image
     make run_preflight
   when: manual
   tags:
@@ -503,33 +507,44 @@ update_operators_redhat:
   stage: redhat
   before_script: *setup_github_access
   script: |
-    set -x 
+    set -x
     docker login -u ${RH_DOCKER_USER} -p ${RH_DOCKER_PASSWORD} registry.connect.redhat.com
     export VERSION=$(sed 's/^v//' version.txt)
-    
+
     export IMG_PULL_SECRET=null
     export PIPE=null
     export IMG=${RH_REGISTRY}/csi-operator
     OPERATOR_TAG=$(./scripts/img_to_digest.sh "${IMG}:${VERSION}") || exit 1
     export OPERATOR_TAG
-    
+
     export CSI_PLUGIN_IMG=${RH_REGISTRY}/csi
     CSI_TAG=$(./scripts/img_to_digest.sh "${CSI_PLUGIN_IMG}:${VERSION}") || exit 1
     export CSI_TAG
 
-    # Extensions controller is Docker Hub only (not in Red Hat catalog). Pin digest explicitly.
+    # Extensions controller is Docker Hub only.
+    # Resolve digest from the same version's -extensions tag.
     export EXTENSIONS_IMG=docker.io/vastdataorg/csi
-    export EXTENSIONS_TAG='@sha256:f6561aa2270a1acbd8a1cb20a37923304f3eca171819d8d142f7f52585146cff'
-    
+    EXTENSIONS_TAG=$(./scripts/img_to_digest.sh "${EXTENSIONS_IMG}:v${VERSION}-extensions") || exit 1
+    export EXTENSIONS_TAG
+
     if [ -z "$OPERATOR_TAG" ]; then
         echo "Error: OPERATOR_TAG is empty."
         exit 1
-    fi    
+    fi
     if [ -z "$CSI_TAG" ]; then
         echo "Error: CSI_TAG is empty."
         exit 1
     fi
-    
+    if [ -z "$EXTENSIONS_TAG" ]; then
+        echo "Error: EXTENSIONS_TAG is empty."
+        exit 1
+    fi
+
+    RELEASE_OPERATOR_IMAGE="${DOCKER_REGISTRY}/dev/vast-csi:v${VERSION}-operator"
+    echo "Mirroring RH operator ${IMG}:${VERSION} -> ${RELEASE_OPERATOR_IMAGE}"
+    docker tag "${IMG}:${VERSION}" "${RELEASE_OPERATOR_IMAGE}"
+    docker push "${RELEASE_OPERATOR_IMAGE}"
+
     # Push CSI Operator bundle also to the internal ECR registry.
     # We might want to test it before release
     OPERATOR_BUNDLE_TAG=internal-bundle-certified
@@ -538,35 +553,52 @@ update_operators_redhat:
     docker tag "${IMG}:latest-csi-operator-bundle" "${IMAGE_NAME}-internal-bundle-certified"
     echo "Pushing pre-release bundle: ${IMAGE_NAME}-internal-bundle-certified"
     docker push "${IMAGE_NAME}-internal-bundle-certified"
-    
+
     # Clone and setup repository with upstream sync
     git clone git@github.com:vast-data/certified-operators.git
     cd certified-operators
-    
+
     # Add upstream remote and fetch latest changes
     git remote add upstream https://github.com/redhat-openshift-ecosystem/certified-operators.git
     git fetch upstream
-    
+
     # Reset to upstream main to get clean base (this handles conflicts automatically)
     echo "Syncing with upstream certified-operators repository..."
     git reset --hard upstream/main
-    
+
     DEST=operators/vast-csi-operator/${VERSION}
     echo "Preparing operator bundle for version ${VERSION} (images: ${IMAGE_TAG})..."
-    
+
     # Remove existing version if it exists and create fresh directory
-    rm -rf $DEST && mkdir -p $DEST    
+    rm -rf $DEST && mkdir -p $DEST
     cp -r ../bundle/manifests $DEST
     cp -r ../bundle/metadata $DEST
-    
+
     # Commit and push changes
     git add .
-    git commit -sam "operator vast-csi-operator (${VERSION})"    
-    
+    git commit -sam "operator vast-csi-operator (${VERSION})"
+
     # Force push since we reset to upstream (this is safe since we're the only ones using this fork)
     git push origin main --force
-    
+
     echo "Successfully pushed VAST CSI Operator ${VERSION} to certified-operators"
+    cd ..
+
+    # Do NOT docker-tag the RH certified bundle as v*-operator-bundle (that embedded
+    # registry.connect.redhat.com refs). Rebuild with mutable ECR image tags, then push.
+    RELEASE_BUNDLE_IMAGE="${DOCKER_REGISTRY}/dev/vast-csi:v${VERSION}-operator-bundle"
+    export IMG=${DOCKER_REGISTRY}/dev/vast-csi
+    export IMG_PULL_SECRET=null
+    unset OPERATOR_PROXY_IMG
+    export CSI_PLUGIN_IMG=${IMG}
+    export EXTENSIONS_IMG=${IMG}
+    export OPERATOR_TAG=v${VERSION}-operator
+    export CSI_TAG=v${VERSION}
+    export EXTENSIONS_TAG=v${VERSION}-extensions
+    export OPERATOR_BUNDLE_TAG=v${VERSION}-operator-bundle
+    make operator-bundle-build
+    make operator-bundle-push
+    echo "Pushing release bundle: ${RELEASE_BUNDLE_IMAGE}"
   when: manual
   tags:
     - vast-dev-builder
@@ -578,22 +610,23 @@ update_operators_operatorhub:
   script: |
     set -x
     export VERSION=$(cat version.txt)
-    
+
     # Login to Docker Hub to pull public images
     docker login -u ${DOCKER_USER} -p ${DOCKER_PASSWORD} docker.io
 
     export IMG_PULL_SECRET=null
     export PIPE=null
-    
+
     export IMG=docker.io/vastdataorg/csi
     export CSI_PLUGIN_IMG=$IMG
-    
+
     export OPERATOR_TAG=$(./scripts/img_to_digest.sh "${IMG}:${VERSION}-operator")
     export CSI_TAG=$(./scripts/img_to_digest.sh "${IMG}:${VERSION}")
-    # Extensions controller: pin Docker Hub digest (not resolved dynamically).
+    # Extensions controller: resolve Docker Hub digest from ${VERSION}-extensions (same as CSI/operator).
     export EXTENSIONS_IMG=$IMG
-    export EXTENSIONS_TAG='@sha256:f6561aa2270a1acbd8a1cb20a37923304f3eca171819d8d142f7f52585146cff'
-    
+    EXTENSIONS_TAG=$(./scripts/img_to_digest.sh "${EXTENSIONS_IMG}:${VERSION}-extensions") || exit 1
+    export EXTENSIONS_TAG
+
     if [ -z "$OPERATOR_TAG" ]; then
         echo "Error: OPERATOR_TAG is empty."
         exit 1
@@ -602,31 +635,35 @@ update_operators_operatorhub:
         echo "Error: CSI_TAG is empty."
         exit 1
     fi
-    
+    if [ -z "$EXTENSIONS_TAG" ]; then
+        echo "Error: EXTENSIONS_TAG is empty."
+        exit 1
+    fi
+
     make operator-bundle-gen
-    
+
     # Clone and setup repository with upstream sync
     git clone git@github.com:vast-data/community-operators.git
     cd community-operators
-    
+
     # Add upstream remote and fetch latest changes
     git remote add upstream https://github.com/k8s-operatorhub/community-operators.git
     git fetch upstream
-    
+
     # Reset to upstream main to get clean base (this handles conflicts automatically)
     echo "Syncing with upstream community-operators repository..."
     git reset --hard upstream/main
-    
+
     # Prepare destination directory
     export VERSION=${VERSION#v}  # Remove the 'v' prefix
     DEST=operators/vast-csi-operator/${VERSION}
     echo "Preparing operator bundle for version ${VERSION}..."
-    
+
     # Remove existing version if it exists and create fresh directory
-    rm -rf $DEST && mkdir -p $DEST    
+    rm -rf $DEST && mkdir -p $DEST
     cp -r ../bundle/manifests $DEST
     cp -r ../bundle/metadata $DEST
-    
+
     # Create ci.yaml file at operator level (not version level) for automatic PR merging
     CI_YAML_FILE=operators/vast-csi-operator/ci.yaml
     echo "---" > $CI_YAML_FILE
@@ -636,14 +673,14 @@ update_operators_operatorhub:
     echo "reviewers:" >> $CI_YAML_FILE
     echo "  - volodymyr-boiko" >> $CI_YAML_FILE
     echo "  - vast-data" >> $CI_YAML_FILE
-    
+
     # Commit and push changes
     git add .
-    git commit -sam "operator vast-csi-operator (${VERSION})"    
-    
+    git commit -sam "operator vast-csi-operator (${VERSION})"
+
     # Force push since we reset to upstream (this is safe since we're the only ones using this fork)
     git push origin main --force
-    
+
     echo "Successfully pushed VAST CSI Operator ${VERSION} to community-operators"
   when: manual
   tags:

@@ -468,6 +468,87 @@ func (x *ResolveCOSIBucketAuthRequest) GetBucketId() string {
 	return ""
 }
 
+type ClearCOSIBucketFinalizerRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// bucket_id is the COSI driver bucket identifier (Bucket.status.bucketID).
+	BucketId      string `protobuf:"bytes,1,opt,name=bucket_id,json=bucketId,proto3" json:"bucket_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClearCOSIBucketFinalizerRequest) Reset() {
+	*x = ClearCOSIBucketFinalizerRequest{}
+	mi := &file_vast_extensions_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClearCOSIBucketFinalizerRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClearCOSIBucketFinalizerRequest) ProtoMessage() {}
+
+func (x *ClearCOSIBucketFinalizerRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_vast_extensions_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClearCOSIBucketFinalizerRequest.ProtoReflect.Descriptor instead.
+func (*ClearCOSIBucketFinalizerRequest) Descriptor() ([]byte, []int) {
+	return file_vast_extensions_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ClearCOSIBucketFinalizerRequest) GetBucketId() string {
+	if x != nil {
+		return x.BucketId
+	}
+	return ""
+}
+
+type ClearCOSIBucketFinalizerResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClearCOSIBucketFinalizerResponse) Reset() {
+	*x = ClearCOSIBucketFinalizerResponse{}
+	mi := &file_vast_extensions_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClearCOSIBucketFinalizerResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClearCOSIBucketFinalizerResponse) ProtoMessage() {}
+
+func (x *ClearCOSIBucketFinalizerResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_vast_extensions_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClearCOSIBucketFinalizerResponse.ProtoReflect.Descriptor instead.
+func (*ClearCOSIBucketFinalizerResponse) Descriptor() ([]byte, []int) {
+	return file_vast_extensions_proto_rawDescGZIP(), []int{8}
+}
+
 var File_vast_extensions_proto protoreflect.FileDescriptor
 
 const file_vast_extensions_proto_rawDesc = "" +
@@ -500,15 +581,19 @@ const file_vast_extensions_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\";\n" +
 	"\x1cResolveCOSIBucketAuthRequest\x12\x1b\n" +
-	"\tbucket_id\x18\x01 \x01(\tR\bbucketId*H\n" +
+	"\tbucket_id\x18\x01 \x01(\tR\bbucketId\">\n" +
+	"\x1fClearCOSIBucketFinalizerRequest\x12\x1b\n" +
+	"\tbucket_id\x18\x01 \x01(\tR\bbucketId\"\"\n" +
+	" ClearCOSIBucketFinalizerResponse*H\n" +
 	"\fFailoverType\x12\x1c\n" +
 	"\x18FAILOVER_TYPE_UNGRACEFUL\x10\x00\x12\x1a\n" +
-	"\x16FAILOVER_TYPE_GRACEFUL\x10\x012\xd4\x03\n" +
+	"\x16FAILOVER_TYPE_GRACEFUL\x10\x012\xda\x04\n" +
 	"\x0eVastExtensions\x12w\n" +
 	"\x14GetReplicationTenant\x12..vastextensions.v1.GetReplicationTenantRequest\x1a/.vastextensions.v1.GetReplicationTenantResponse\x12q\n" +
 	"\x12GetReplicationInfo\x12,.vastextensions.v1.GetReplicationInfoRequest\x1a-.vastextensions.v1.GetReplicationInfoResponse\x12b\n" +
 	"\rResolveSecret\x12'.vastextensions.v1.ResolveSecretRequest\x1a(.vastextensions.v1.ResolveSecretResponse\x12r\n" +
-	"\x15ResolveCOSIBucketAuth\x12/.vastextensions.v1.ResolveCOSIBucketAuthRequest\x1a(.vastextensions.v1.ResolveSecretResponseB`Z^github.com/vast-data/vast-csi/extensions-controller/internal/server/extensions/v1;extensionsv1b\x06proto3"
+	"\x15ResolveCOSIBucketAuth\x12/.vastextensions.v1.ResolveCOSIBucketAuthRequest\x1a(.vastextensions.v1.ResolveSecretResponse\x12\x83\x01\n" +
+	"\x18ClearCOSIBucketFinalizer\x122.vastextensions.v1.ClearCOSIBucketFinalizerRequest\x1a3.vastextensions.v1.ClearCOSIBucketFinalizerResponseB`Z^github.com/vast-data/vast-csi/extensions-controller/internal/server/extensions/v1;extensionsv1b\x06proto3"
 
 var (
 	file_vast_extensions_proto_rawDescOnce sync.Once
@@ -523,34 +608,38 @@ func file_vast_extensions_proto_rawDescGZIP() []byte {
 }
 
 var file_vast_extensions_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_vast_extensions_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_vast_extensions_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_vast_extensions_proto_goTypes = []any{
-	(FailoverType)(0),                    // 0: vastextensions.v1.FailoverType
-	(*GetReplicationTenantRequest)(nil),  // 1: vastextensions.v1.GetReplicationTenantRequest
-	(*GetReplicationTenantResponse)(nil), // 2: vastextensions.v1.GetReplicationTenantResponse
-	(*GetReplicationInfoRequest)(nil),    // 3: vastextensions.v1.GetReplicationInfoRequest
-	(*GetReplicationInfoResponse)(nil),   // 4: vastextensions.v1.GetReplicationInfoResponse
-	(*ResolveSecretRequest)(nil),         // 5: vastextensions.v1.ResolveSecretRequest
-	(*ResolveSecretResponse)(nil),        // 6: vastextensions.v1.ResolveSecretResponse
-	(*ResolveCOSIBucketAuthRequest)(nil), // 7: vastextensions.v1.ResolveCOSIBucketAuthRequest
-	nil,                                  // 8: vastextensions.v1.ResolveSecretResponse.SecretsEntry
+	(FailoverType)(0),                        // 0: vastextensions.v1.FailoverType
+	(*GetReplicationTenantRequest)(nil),      // 1: vastextensions.v1.GetReplicationTenantRequest
+	(*GetReplicationTenantResponse)(nil),     // 2: vastextensions.v1.GetReplicationTenantResponse
+	(*GetReplicationInfoRequest)(nil),        // 3: vastextensions.v1.GetReplicationInfoRequest
+	(*GetReplicationInfoResponse)(nil),       // 4: vastextensions.v1.GetReplicationInfoResponse
+	(*ResolveSecretRequest)(nil),             // 5: vastextensions.v1.ResolveSecretRequest
+	(*ResolveSecretResponse)(nil),            // 6: vastextensions.v1.ResolveSecretResponse
+	(*ResolveCOSIBucketAuthRequest)(nil),     // 7: vastextensions.v1.ResolveCOSIBucketAuthRequest
+	(*ClearCOSIBucketFinalizerRequest)(nil),  // 8: vastextensions.v1.ClearCOSIBucketFinalizerRequest
+	(*ClearCOSIBucketFinalizerResponse)(nil), // 9: vastextensions.v1.ClearCOSIBucketFinalizerResponse
+	nil,                                      // 10: vastextensions.v1.ResolveSecretResponse.SecretsEntry
 }
 var file_vast_extensions_proto_depIdxs = []int32{
-	0, // 0: vastextensions.v1.GetReplicationInfoResponse.failover_type:type_name -> vastextensions.v1.FailoverType
-	8, // 1: vastextensions.v1.ResolveSecretResponse.secrets:type_name -> vastextensions.v1.ResolveSecretResponse.SecretsEntry
-	1, // 2: vastextensions.v1.VastExtensions.GetReplicationTenant:input_type -> vastextensions.v1.GetReplicationTenantRequest
-	3, // 3: vastextensions.v1.VastExtensions.GetReplicationInfo:input_type -> vastextensions.v1.GetReplicationInfoRequest
-	5, // 4: vastextensions.v1.VastExtensions.ResolveSecret:input_type -> vastextensions.v1.ResolveSecretRequest
-	7, // 5: vastextensions.v1.VastExtensions.ResolveCOSIBucketAuth:input_type -> vastextensions.v1.ResolveCOSIBucketAuthRequest
-	2, // 6: vastextensions.v1.VastExtensions.GetReplicationTenant:output_type -> vastextensions.v1.GetReplicationTenantResponse
-	4, // 7: vastextensions.v1.VastExtensions.GetReplicationInfo:output_type -> vastextensions.v1.GetReplicationInfoResponse
-	6, // 8: vastextensions.v1.VastExtensions.ResolveSecret:output_type -> vastextensions.v1.ResolveSecretResponse
-	6, // 9: vastextensions.v1.VastExtensions.ResolveCOSIBucketAuth:output_type -> vastextensions.v1.ResolveSecretResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	0,  // 0: vastextensions.v1.GetReplicationInfoResponse.failover_type:type_name -> vastextensions.v1.FailoverType
+	10, // 1: vastextensions.v1.ResolveSecretResponse.secrets:type_name -> vastextensions.v1.ResolveSecretResponse.SecretsEntry
+	1,  // 2: vastextensions.v1.VastExtensions.GetReplicationTenant:input_type -> vastextensions.v1.GetReplicationTenantRequest
+	3,  // 3: vastextensions.v1.VastExtensions.GetReplicationInfo:input_type -> vastextensions.v1.GetReplicationInfoRequest
+	5,  // 4: vastextensions.v1.VastExtensions.ResolveSecret:input_type -> vastextensions.v1.ResolveSecretRequest
+	7,  // 5: vastextensions.v1.VastExtensions.ResolveCOSIBucketAuth:input_type -> vastextensions.v1.ResolveCOSIBucketAuthRequest
+	8,  // 6: vastextensions.v1.VastExtensions.ClearCOSIBucketFinalizer:input_type -> vastextensions.v1.ClearCOSIBucketFinalizerRequest
+	2,  // 7: vastextensions.v1.VastExtensions.GetReplicationTenant:output_type -> vastextensions.v1.GetReplicationTenantResponse
+	4,  // 8: vastextensions.v1.VastExtensions.GetReplicationInfo:output_type -> vastextensions.v1.GetReplicationInfoResponse
+	6,  // 9: vastextensions.v1.VastExtensions.ResolveSecret:output_type -> vastextensions.v1.ResolveSecretResponse
+	6,  // 10: vastextensions.v1.VastExtensions.ResolveCOSIBucketAuth:output_type -> vastextensions.v1.ResolveSecretResponse
+	9,  // 11: vastextensions.v1.VastExtensions.ClearCOSIBucketFinalizer:output_type -> vastextensions.v1.ClearCOSIBucketFinalizerResponse
+	7,  // [7:12] is the sub-list for method output_type
+	2,  // [2:7] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_vast_extensions_proto_init() }
@@ -564,7 +653,7 @@ func file_vast_extensions_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vast_extensions_proto_rawDesc), len(file_vast_extensions_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   8,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

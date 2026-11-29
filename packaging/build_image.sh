@@ -32,6 +32,13 @@ if [[ "$BUILD_CONTEXT" != /* ]]; then
     BUILD_CONTEXT="$REPO_ROOT/$BUILD_CONTEXT"
 fi
 
+# Operator image embeds CRD Helm charts that depend on vast-common (gitignored .tgz).
+# Always vendor deps before docker build so RH/DockerHub publish paths cannot skip this.
+if [[ "$(basename "$DOCKERFILE_PATH")" == "operator.Dockerfile" ]]; then
+    log "INFO" "Operator image build detected; running make operator-chart-deps"
+    make -C "$REPO_ROOT" operator-chart-deps
+fi
+
 if [ ! -f version.txt ] || [ ! -s version.txt ]; then
     log "ERROR" "version.txt does not exist or is empty." && exit 1
 fi
@@ -57,9 +64,15 @@ if [ -n "$PLATFORMS" ]; then
     else
         log "INFO" "Using existing Buildx builder instance."
     fi
-    # Build and push the Docker image using Buildx
+    # Build and push the Docker image using Buildx.
+    # Disable provenance/SBOM attestations: BuildKit otherwise adds unknown/unknown
+    # attestation-manifest children to the OCI index. Red Hat Connect often
+    # publishes the index without those blobs, so oc-mirror / skopeo copy --all
+    # fail with "Image not found" on air-gapped installs.
     if ! docker buildx build \
         --platform "$PLATFORMS" \
+        --provenance=false \
+        --sbom=false \
         -t "$IMAGE_TAG" \
         $CACHE_FROM_ARG \
         --build-arg=GIT_COMMIT="$CI_COMMIT_SHA" \

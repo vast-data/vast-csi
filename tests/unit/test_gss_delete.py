@@ -3,8 +3,8 @@
 from unittest.mock import MagicMock
 
 import pytest
-from easypy.bunch import Bunch
-from easypy.semver import SemVer
+from vast_csi.common.bunch import Bunch
+from vast_csi.common.semver import SemVer
 
 from vast_csi.csi_types import ABORTED
 from vast_csi.exceptions import Abort

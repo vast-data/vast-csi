@@ -126,15 +126,21 @@ def _make_stub(*, refresh: bool = False) -> vast_extensions_pb2_grpc.VastExtensi
         return _cached_stub
 
 
-def _rpc(method_name: str, request):
+def _rpc(method_name: str, request, *, timeout=None):
+    call_kwargs = {}
+    if timeout is not None:
+        call_kwargs["timeout"] = timeout
     stub = _make_stub()
     try:
-        return getattr(stub, method_name)(request)
+        return getattr(stub, method_name)(request, **call_kwargs)
     except grpc.RpcError as exc:
+        # Bounded call: one attempt only — do not open a second wait.
+        if timeout is not None:
+            raise
         if exc.code() not in _CONNECTION_ERROR_CODES:
             raise
         stub = _make_stub(refresh=True)
-        return getattr(stub, method_name)(request)
+        return getattr(stub, method_name)(request, **call_kwargs)
 
 
 def get_storage_class_tenant_guid(storage_class: str) -> str:
@@ -196,6 +202,20 @@ def resolve_cosi_bucket_auth(bucket_id: str) -> dict[str, str]:
         vast_extensions_pb2.ResolveCOSIBucketAuthRequest(bucket_id=bucket_id),
     )
     return dict(resp.secrets)
+
+
+# Bound so a wedged extensions-manager cannot hold DriverDeleteBucket open
+# under bulk teardown (sidecar retries on failure).
+_CLEAR_BUCKET_FINALIZER_TIMEOUT_S = 15
+
+
+def clear_cosi_bucket_finalizer(bucket_id: str) -> None:
+    """Strip stock COSI Bucket protection finalizers after backend delete."""
+    _rpc(
+        "ClearCOSIBucketFinalizer",
+        vast_extensions_pb2.ClearCOSIBucketFinalizerRequest(bucket_id=bucket_id),
+        timeout=_CLEAR_BUCKET_FINALIZER_TIMEOUT_S,
+    )
 
 
 def get_tenant_guid_for_sibling(storage_class: str) -> str:

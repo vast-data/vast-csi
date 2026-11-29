@@ -1,7 +1,7 @@
 """Tests for ResourceIterator pagination functionality."""
 import pytest
 from unittest.mock import MagicMock, patch
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
 from vast_csi.session import ResourceIterator, VastResource
 from vast_csi.session.resources import View
 

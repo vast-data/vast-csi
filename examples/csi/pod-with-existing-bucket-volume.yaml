@@ -1,7 +1,10 @@
+# Mount an existing S3 bucket view over NFS for the lifetime of the pod.
+# Requires admin StorageClass with bucket_name (see storageclass-existing-bucket.yaml).
+# Do not put bucket_name on CSI inline volumeAttributes — that path is rejected.
 apiVersion: v1
 kind: Pod
 metadata:
-  name: my-csi-app-inline-bucket-volume
+  name: my-csi-app-existing-bucket
 spec:
   containers:
     - name: my-frontend
@@ -9,14 +12,18 @@ spec:
       command: ["sleep", "100000"]
       volumeMounts:
         - mountPath: /data
-          name: my-csi-volume
+          name: bucket-volume
   volumes:
-    - name: my-csi-volume
-      csi:
-        driver: csi.vastdata.com
-        volumeAttributes:
-          bucket_name: my-existing-bucket
-          mount_options: vers=4.1
-          vip_pool_name: vippool-1
-        nodePublishSecretRef:
-          name: vast-mgmt
+    - name: bucket-volume
+      ephemeral:
+        volumeClaimTemplate:
+          metadata:
+            labels:
+              type: existing-bucket
+          spec:
+            accessModes:
+              - ReadWriteMany
+            storageClassName: csi-vast-existing-bucket
+            resources:
+              requests:
+                storage: 1Gi

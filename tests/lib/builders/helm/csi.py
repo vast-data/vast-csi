@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Self
 
 from lib.builders.helm.base import HelmValuesBuilder, secret_fields, vippool_fields
-from lib.constants import CSI_NAMESPACE, NFS_MOUNT_OPTIONS, PASSWORD, ROOT_EXPORT, SNAPSHOT_CLASS, USERNAME, VIEW_POLICY_NAME, VIPPOOL_NAME, nfs_storage_class
+from lib.constants import CSI_NAMESPACE, NFS_MOUNT_OPTIONS, NFS_SNAPSHOT_CLASS, PASSWORD, ROOT_EXPORT, USERNAME, VIEW_POLICY_NAME, VIPPOOL_NAME, nfs_storage_class
 from lib.features import Features
 
 
@@ -138,5 +138,5 @@ class VastCsiHelmValuesBuilder(HelmValuesBuilder):
         return self
 
     def with_snapshot_classes(self, *, namespace: str = CSI_NAMESPACE) -> Self:
-        self._values.setdefault("snapshotClasses", {})[SNAPSHOT_CLASS] = secret_fields(namespace)
+        self._values.setdefault("snapshotClasses", {})[NFS_SNAPSHOT_CLASS] = secret_fields(namespace)
         return self

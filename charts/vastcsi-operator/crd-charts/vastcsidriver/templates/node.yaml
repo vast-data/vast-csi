@@ -28,7 +28,7 @@ spec:
         app: {{ $name_prefix }}-vast-node
         role: csi-vast
 {{- include "vast.common.labels" . | nindent 8 }}
-    storage.vastdata.com/driverType: {{ .Values.driverType }}
+        storage.vastdata.com/driverType: {{ .Values.driverType }}
     spec:
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -158,6 +158,13 @@ spec:
             - name: host
               mountPath: /host
               mountPropagation: "Bidirectional"
+{{- if .Values.seLinuxMount }}
+            # libmount drops -o context= unless it can read the SELinux config,
+            # and kubelet then rejects the mount as a driver fault.
+            - name: selinux-config
+              mountPath: /etc/selinux/config
+              readOnly: true
+{{- end }}
           {{- else if .Values.node.metrics.enabled }}
             - name: host
               mountPath: /host
@@ -218,6 +225,12 @@ spec:
           hostPath:
             path: /
             type: Directory
+{{- if .Values.seLinuxMount }}
+        - name: selinux-config
+          hostPath:
+            path: /etc/selinux/config
+            type: File
+{{- end }}
         {{- else if .Values.node.metrics.enabled }}
         - name: host
           hostPath:

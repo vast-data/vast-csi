@@ -1935,6 +1935,13 @@ spec:
         Indicates whether this CSI driver requires an attach operation, implementing ControllerPublishVolume.
         If set to false, the driver will perform ControllerPublishVolume as part of NodePublishVolume operation,
         potentially speeding up volume attachment where HTTP/HTTPS ports are not open.
+    inlineEphemeralStrictTrust:
+      type: boolean
+      default: {{ .Values.inlineEphemeralStrictTrust }}
+      description: |-
+        When true (default), CSI-inline EV requires nodePublishSecretRef and rejects
+        attach-to-existing volumeAttributes (bucket_name / schema / export_path).
+        Set false only for legacy compatibility — reopens the inline-EV trust hole.
     useLocalIpForMount:
       description:  Use this local IP address for mounting, when the StorageClass does not define a vipPool. This is useful for DPU-based deployments.
       type: string
@@ -2029,7 +2036,7 @@ spec:
       format: int32
       default: {{ .Values.mountUmountTimeout }}
     forceLazyUmountOnTimeout:
-      description: When true, a umount that times out is retried with lazy unmount (-l).
+      description: "When true, a timed-out umount is retried with lazy unmount (-l). NFS: also on umount failure (e.g. EBUSY). Block: timeout only."
       type: boolean
       default: {{ .Values.forceLazyUmountOnTimeout }}
     credSerializationSecret:
@@ -2062,6 +2069,13 @@ spec:
         to enforce read-only semantics at the OS level.
       type: boolean
       default: {{ .Values.allowROManyBlockFsMode }}
+    seLinuxMount:
+      description: |-
+        (Block driver only) Let kubelet pass an SELinux mount context to the block plugin
+        instead of recursively relabeling volume contents. Enable on SELinux-enforcing
+        clusters such as OpenShift so read-only filesystem volumes can be mounted.
+      type: boolean
+      default: {{ .Values.seLinuxMount }}
     disableUsageStats:
       description: >-
         Disable sending usage statistics to VAST cluster.
@@ -2448,6 +2462,14 @@ specDescriptors:
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
       - 'urn:alm:descriptor:com.tectonic.ui:hidden'
+  - description: |-
+      When true (default), CSI-inline EV requires nodePublishSecretRef and rejects
+      attach-to-existing volumeAttributes. false = legacy (reopens the trust hole).
+    displayName: inlineEphemeralStrictTrust
+    path: inlineEphemeralStrictTrust
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.ui:hidden'
   - description: Global deletionViewPolicy
     displayName: deletionViewPolicy
     path: deletionViewPolicy
@@ -2536,6 +2558,16 @@ specDescriptors:
       in read-only mode with OS-level read-only enforcement.
     displayName: Allow ROX Block Filesystem Mode
     path: allowROManyBlockFsMode
+    x-descriptors:
+      - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
+      - 'urn:alm:descriptor:com.tectonic.ui:advanced'
+      - *block-driver-dep
+  - description: >-
+      (Block driver only) Let kubelet pass an SELinux mount context to the block plugin
+      instead of recursively relabeling volume contents. Enable on SELinux-enforcing
+      clusters such as OpenShift so read-only filesystem volumes can be mounted.
+    displayName: SELinux Mount
+    path: seLinuxMount
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:booleanSwitch'
       - 'urn:alm:descriptor:com.tectonic.ui:advanced'
@@ -2654,7 +2686,7 @@ specDescriptors:
     x-descriptors:
       - 'urn:alm:descriptor:com.tectonic.ui:fieldDependency:node.nfsServices.enabled:true'
       - *nfs-driver-dep
-  - description: When true, a umount that times out is retried with lazy unmount (-l).
+  - description: "When true, a timed-out umount is retried with lazy unmount (-l). NFS: also on umount failure (e.g. EBUSY). Block: timeout only."
     displayName: Force Lazy Umount On Timeout
     path: forceLazyUmountOnTimeout
     x-descriptors:
@@ -2829,6 +2861,7 @@ example:
     fallbackToDeser: {{ .Values.fallbackToDeser }}
     resolveMountSymlinks: {{ .Values.resolveMountSymlinks }}
     allowROManyBlockFsMode: {{ .Values.allowROManyBlockFsMode }}
+    seLinuxMount: {{ .Values.seLinuxMount }}
     disableUsageStats: {{ .Values.disableUsageStats }}
     cacheMaxAgeSeconds: {{ .Values.cacheMaxAgeSeconds }}
     useLocalIpForMount: {{ .Values.useLocalIpForMount }}
@@ -2838,6 +2871,7 @@ example:
     endpoint: {{ .Values.endpoint }}
     sslCertsSecretName: {{ .Values.sslCertsSecretName }}
     attachRequired: {{ .Values.attachRequired }}
+    inlineEphemeralStrictTrust: {{ .Values.inlineEphemeralStrictTrust }}
     replicationEnabled: {{ .Values.replicationEnabled }}
     csiAddonsSidecar:
       operationTimeout: {{ .Values.csiAddonsSidecar.operationTimeout }}

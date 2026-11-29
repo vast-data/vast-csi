@@ -43,6 +43,8 @@
 {{- end }}
 - name: X_CSI_FALLBACK_TO_DESER
   value: {{ $root.Values.fallbackToDeser | quote }}
+- name: X_CSI_INLINE_EPHEMERAL_STRICT_TRUST
+  value: {{ $root.Values.inlineEphemeralStrictTrust | quote }}
 {{- range $key, $value := .extraEnv }}
 - name: {{ $key }}
   value: {{ $value | quote }}

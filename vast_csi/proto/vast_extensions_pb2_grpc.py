@@ -55,6 +55,11 @@ class VastExtensionsStub(object):
                 request_serializer=vast__extensions__pb2.ResolveCOSIBucketAuthRequest.SerializeToString,
                 response_deserializer=vast__extensions__pb2.ResolveSecretResponse.FromString,
                 _registered_method=True)
+        self.ClearCOSIBucketFinalizer = channel.unary_unary(
+                '/vastextensions.v1.VastExtensions/ClearCOSIBucketFinalizer',
+                request_serializer=vast__extensions__pb2.ClearCOSIBucketFinalizerRequest.SerializeToString,
+                response_deserializer=vast__extensions__pb2.ClearCOSIBucketFinalizerResponse.FromString,
+                _registered_method=True)
 
 
 class VastExtensionsServicer(object):
@@ -90,6 +95,18 @@ class VastExtensionsServicer(object):
     def ResolveCOSIBucketAuth(self, request, context):
         """ResolveCOSIBucketAuth resolves VMS credentials for a COSI bucket_id by
         looking up the Bucket CR and resolving vastdata.com/secret-* parameters.
+        If those parameters are absent, returns an empty secrets map so the driver
+        can fall back to chart-mounted /opt/vms-auth.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ClearCOSIBucketFinalizer(self, request, context):
+        """ClearCOSIBucketFinalizer strips stock COSI protection finalizers from the
+        Bucket CR after DriverDeleteBucket has cleaned the backend. Used so a
+        conflict / missing BucketClaim in objectstorage-sidecar cannot leave the
+        Bucket Terminating with bucket-protection stuck.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -117,6 +134,11 @@ def add_VastExtensionsServicer_to_server(servicer, server):
                     servicer.ResolveCOSIBucketAuth,
                     request_deserializer=vast__extensions__pb2.ResolveCOSIBucketAuthRequest.FromString,
                     response_serializer=vast__extensions__pb2.ResolveSecretResponse.SerializeToString,
+            ),
+            'ClearCOSIBucketFinalizer': grpc.unary_unary_rpc_method_handler(
+                    servicer.ClearCOSIBucketFinalizer,
+                    request_deserializer=vast__extensions__pb2.ClearCOSIBucketFinalizerRequest.FromString,
+                    response_serializer=vast__extensions__pb2.ClearCOSIBucketFinalizerResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -228,6 +250,33 @@ class VastExtensions(object):
             '/vastextensions.v1.VastExtensions/ResolveCOSIBucketAuth',
             vast__extensions__pb2.ResolveCOSIBucketAuthRequest.SerializeToString,
             vast__extensions__pb2.ResolveSecretResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ClearCOSIBucketFinalizer(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/vastextensions.v1.VastExtensions/ClearCOSIBucketFinalizer',
+            vast__extensions__pb2.ClearCOSIBucketFinalizerRequest.SerializeToString,
+            vast__extensions__pb2.ClearCOSIBucketFinalizerResponse.FromString,
             options,
             channel_credentials,
             insecure,

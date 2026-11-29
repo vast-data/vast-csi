@@ -16,6 +16,9 @@ metadata:
 spec:
   attachRequired: {{ .Values.attachRequired }}
   podInfoOnMount: true
+{{- if eq .Values.driverType "block" }}
+  seLinuxMount: {{ .Values.seLinuxMount }}
+{{- end }}
   volumeLifecycleModes:
     - Persistent
     - Ephemeral

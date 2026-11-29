@@ -43,6 +43,7 @@ class BlockProvisionBase(BaseVolumeBuilder):
     pvc_name: Optional[str] = None
     pvc_namespace: Optional[str] = None
     host_encryption: Optional[dict] = None
+    format_options: Optional[list] = None
     volume_content_source: Optional[types.VolumeContentSource] = None  # Either volume or snapshot
 
     @classmethod
@@ -69,6 +70,8 @@ class BlockProvisionBase(BaseVolumeBuilder):
         cls._validate_mount_src(vip_pool_name, vip_pool_fqdn, conf.use_local_ip_for_mount)
         cluster_name = parameters.get("cluster_name")
         blocking_clones = cls._get_bool_param(parameters, "blocking_clones")
+        raw_fmt = parameters.get("format_options")
+        format_options = json.loads(raw_fmt) if raw_fmt else None
         qos_policy = parameters.get("qos_policy")
         if "qos_policy_id" in parameters:
             qos_policy_id = int(parameters.get("qos_policy_id"))
@@ -94,6 +97,7 @@ class BlockProvisionBase(BaseVolumeBuilder):
             qos_policy=qos_policy,
             volume_content_source=volume_content_source,
             blocking_clones=blocking_clones,
+            format_options=format_options,
             **metadata,
         )
 
@@ -136,7 +140,9 @@ class BlockProvisionBase(BaseVolumeBuilder):
             if self.vip_pool_fqdn_random_prefix:
                 context["vip_pool_fqdn_random_prefix"] = "true"
         if self.host_encryption:
-            context[f"host_encryption"] = json.dumps(self.host_encryption)
+            context["host_encryption"] = json.dumps(self.host_encryption)
+        if self.format_options:
+            context["format_options"] = json.dumps(self.format_options)
         return context
 
 

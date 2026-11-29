@@ -28,7 +28,7 @@ import requests.exceptions
 import urllib3.exceptions
 from google.protobuf import timestamp_pb2, duration_pb2
 
-from easypy.caching import cached_property
+from functools import cached_property
 
 from vast_csi.proto import replication_pb2_grpc
 from vast_csi.logging import logger

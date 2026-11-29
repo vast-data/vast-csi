@@ -38,6 +38,7 @@
   {{- fail "storagePath is required value. Please specify valid storage path" -}}
 {{- end }}
 {{- $lifecycle_rules := pluck "lifecycleRules" $options $.Values.bucketClassDefaults | first | default list -}}
+{{- $allow_clones := pluck "allowClones" $options $.Values.bucketClassDefaults | first | default false -}}
 {{- if or (hasKey $options "bucket_owner") (hasKey $options "bucket_owner_context") -}}
 {{- fail (printf "BucketClass '%s': use Helm keys bucketOwner / bucketOwnerContext (not bucket_owner / bucket_owner_context)" $name) -}}
 {{- end -}}
@@ -51,6 +52,36 @@
 {{- end -}}
 {{- $bucket_owner := $bucket_owner_raw | quote -}}
 {{- $bucket_owner_context := $bucket_owner_context_raw | quote -}}
+{{- if or (hasKey $options "userUidMin") (hasKey $options "userUidCount") -}}
+{{- fail (printf "BucketClass '%s': use Helm key userUidPool.min / userUidPool.count (not userUidMin / userUidCount)" $name) -}}
+{{- end -}}
+{{- $user_uid_pool := pluck "userUidPool" $options $.Values.bucketClassDefaults | first | default dict -}}
+{{- if not (kindIs "map" $user_uid_pool) -}}
+{{- fail (printf "userUidPool must be a map with min and count on BucketClass '%s'" $name) -}}
+{{- end -}}
+{{/* hasKey + decimalString: min/count 0 are valid (sprig empty treats 0 as empty).
+   float64 must not use toString (emits 1e+06 / 2.147...e+09). */}}
+{{- $user_uid_min := "" -}}
+{{- $user_uid_count := "" -}}
+{{- if hasKey $user_uid_pool "min" -}}
+{{- $user_uid_min = include "vast.common.params.decimalString" (index $user_uid_pool "min") -}}
+{{- end -}}
+{{- if hasKey $user_uid_pool "count" -}}
+{{- $user_uid_count = include "vast.common.params.decimalString" (index $user_uid_pool "count") -}}
+{{- end -}}
+{{- if and (eq $user_uid_min "") (ne $user_uid_count "") -}}
+{{- fail (printf "userUidPool.min is required when userUidPool.count is set on BucketClass '%s'" $name) -}}
+{{- end -}}
+{{- if and (ne $user_uid_min "") (eq $user_uid_count "") -}}
+{{- fail (printf "userUidPool.count is required when userUidPool.min is set on BucketClass '%s'" $name) -}}
+{{- end -}}
+{{/* Quote so params stay strings (SSA rejects bare numbers). */}}
+{{- if ne $user_uid_min "" -}}
+{{- $user_uid_min = $user_uid_min | quote -}}
+{{- end -}}
+{{- if ne $user_uid_count "" -}}
+{{- $user_uid_count = $user_uid_count | quote -}}
+{{- end -}}
 
 kind: BucketClass
 apiVersion: objectstorage.k8s.io/v1alpha1
@@ -64,6 +95,7 @@ deletionPolicy: {{ $deletion_policy }}
 parameters:
   root_export: {{ $storage_path }}
   scheme: {{ $scheme }}
+  allow_clones: {{ $allow_clones | quote }}
 {{- include "vast.common.params.keyValue" (dict "values" (dict
   "vip_pool_name" $vip_pool_name
   "vip_pool_fqdn" $vip_pool_fqdn
@@ -71,6 +103,8 @@ parameters:
   "max_size" $max_size
   "bucket_owner" $bucket_owner
   "bucket_owner_context" $bucket_owner_context
+  "user_uid_min" $user_uid_min
+  "user_uid_count" $user_uid_count
 )) | indent 2 }}
 {{- if $lifecycle_rules }}
 {{ include "vast.common.params.json" (dict "value" $lifecycle_rules "key" "lifecycle_rules") | indent 2 }}
@@ -79,9 +113,9 @@ parameters:
   vastdata.com/secret-name: {{ $secret_name }}
   vastdata.com/secret-namespace: {{ $secret_namespace }}
 {{- end }}
-{{- with omit $options "deletionPolicy" "viewPolicy" "vipPool" "vipPoolFQDN" "vipPoolFQDNRandomPrefix" "secretName" "secretNamespace" "scheme" "storagePath" "lifecycleRules" "maxSize" "bucketOwner" "bucketOwnerContext" "bucket_owner" "bucket_owner_context" }}
+{{- with omit $options "deletionPolicy" "viewPolicy" "vipPool" "vipPoolFQDN" "vipPoolFQDNRandomPrefix" "secretName" "secretNamespace" "scheme" "storagePath" "lifecycleRules" "maxSize" "allowClones" "bucketOwner" "bucketOwnerContext" "bucket_owner" "bucket_owner_context" "userUidPool" "userUidMin" "userUidCount" }}
   {{- range $key, $value := . }}
-  {{ $key }}: {{ $value | quote }}
+  {{ $key }}: {{ include "vast.common.params.decimalString" $value | quote }}
 {{- end }}
 {{- end }}
 

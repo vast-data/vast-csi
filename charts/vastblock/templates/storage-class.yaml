@@ -42,6 +42,7 @@
 {{- $qos_policy :=  pluck "qosPolicy" $options $.Values.storageClassDefaults | first | quote -}}
 {{- $host_encryption := pluck "hostEncryption" $options $.Values.storageClassDefaults | first | default dict -}}
 {{- $blocking_clones := pluck "blockingClones" $options $.Values.storageClassDefaults | first | quote -}}
+{{- $format_options := pluck "formatOptions" $options $.Values.storageClassDefaults | first | default list -}}
 
 kind: StorageClass
 apiVersion: storage.k8s.io/v1
@@ -74,6 +75,9 @@ parameters:
 
 {{- if $host_encryption }}
 {{ include "vast.common.params.json" (dict "value" $host_encryption "key" "host_encryption") | indent 2 }}
+{{- end }}
+{{- if $format_options }}
+{{ include "vast.common.params.json" (dict "value" $format_options "key" "format_options") | indent 2 }}
 {{- end }}
 
 {{-  if ne $storage_class_secret ( quote "" ) }}

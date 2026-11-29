@@ -1,3 +1,7 @@
+# CSI inline ephemeral volume (Pod lifetime). Create-time attrs are allowed;
+# do not set bucket_name / schema / export_path here — those attach to an
+# existing view (use storageclass-existing-bucket.yaml + PVC / generic ephemeral).
+# Requires nodePublishSecretRef (chart global VMS secret is not used for EV).
 apiVersion: v1
 kind: Pod
 metadata:

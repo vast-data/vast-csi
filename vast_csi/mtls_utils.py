@@ -11,7 +11,8 @@ from cryptography.hazmat.backends import default_backend
 
 from keyctl import KeyctlWrapper
 
-from easypy.sync import wait, TimeoutException
+from vast_csi.common.timing import wait
+from vast_csi.common.exceptions import TimeoutException
 from vast_csi.logging import logger
 from vast_csi.exceptions import LookupFieldError, XprtsecValidationError
 from vast_csi.serialization_utils import SerializationMixin

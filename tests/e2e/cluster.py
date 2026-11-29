@@ -8,7 +8,7 @@ from plumbum import local
 
 from lib.builders.helm import FleetHelmValuesBuilder
 from lib.constants import CHARTS_DIR, CSI_NAMESPACE, MGMT_SECRET, csi_plugin_image
-from e2e.logging import logger
+from vast_csi.logging import logger
 from lib.features import Features
 from lib.k8s import K8S, make_k8s as make_k8s_client
 

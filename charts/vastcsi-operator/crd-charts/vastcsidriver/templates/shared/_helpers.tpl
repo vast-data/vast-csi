@@ -98,6 +98,8 @@ Shared plugin env. Optional dict override:
 - name: X_CSI_HOST_NAME_PREFIX
   value: {{ $root.Values.hostNamePrefix | quote }}
 {{- end }}
+- name: X_CSI_INLINE_EPHEMERAL_STRICT_TRUST
+  value: {{ $root.Values.inlineEphemeralStrictTrust | quote }}
 {{- end }}
 
 {{- define "vastcsi.addons-list" -}}
@@ -112,3 +114,14 @@ Shared plugin env. Optional dict override:
 - name: X_CSI_FALLBACK_TO_DESER
   value: {{ .Values.fallbackToDeser | quote }}
 {{- end }}
+
+{{/*
+Shared controller/addons identity fields. Include with `| nindent 6`
+next to vast.common.scheduling.fromSection.
+*/}}
+{{- define "vastoperator.controllerPodIdentity" -}}
+{{- with .Values.controller.priorityClassName }}
+priorityClassName: {{ . }}
+{{- end }}
+serviceAccountName: {{ .Release.Name }}-vast-controller-sa
+{{- end -}}

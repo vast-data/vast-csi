@@ -112,22 +112,11 @@ spec:
           resources: {{- toYaml .Values.controller.resources.csiVastPlugin | nindent 12 }}
       hostNetwork: true
       dnsPolicy: {{ .Values.controller.dnsPolicy }}
-      nodeSelector:
-{{- if .Values.controller.runOnMaster}}
-        node-role.kubernetes.io/master: ""
-        {{- end }}
-{{- if .Values.controller.runOnControlPlane }}
-        node-role.kubernetes.io/control-plane: ""
-        {{- end }}
-{{- if .Values.controller.nodeSelector }}
-{{ toYaml .Values.controller.nodeSelector | indent 8 }}
-      {{- end }}
-{{- with .Values.controller.priorityClassName }}
+{{- include "vast.common.scheduling.fromSection" .Values.controller | nindent 6 }}
+{{ with .Values.controller.priorityClassName }}
       priorityClassName: {{ . }}
 {{- end }}
       serviceAccountName: {{ .Release.Name }}-vast-controller-sa
-      tolerations:
-{{ toYaml .Values.controller.tolerations | indent 8 }}
       volumes:
         - name: socket-dir
           emptyDir: {}

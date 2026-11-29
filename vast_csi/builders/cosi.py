@@ -5,16 +5,28 @@ from hashlib import sha256
 from random import randint
 from typing import final, Optional
 
-from easypy.humanize import yesno_to_bool
+from vast_csi.common.semver import SemVer
+from vast_csi.utils import yesno_to_bool
 
+
+from vast_csi.logging import logger
 from vast_csi.cosi_owner import (
     OwnerConfigError,
     OwnerNotFoundError,
     OwnerSpec,
+    UserUidPool,
+    is_uid_collision_message,
+    parse_user_uid_pool,
     resolve_existing_bucket_owner,
     resolve_owner,
 )
-from vast_csi.csi_types import ALREADY_EXISTS, INVALID_ARGUMENT, NOT_FOUND
+from vast_csi.csi_types import (
+    ABORTED,
+    ALREADY_EXISTS,
+    FAILED_PRECONDITION,
+    INVALID_ARGUMENT,
+    NOT_FOUND,
+)
 from vast_csi.exceptions import Abort, ApiError, MissingParameter
 from vast_csi.quantity import parse_quantity
 from vast_csi.session.resources import View
@@ -25,6 +37,12 @@ _VMS_NAME_MAX_LEN = 64
 # COSI sidecar builds bucket name as BucketClass.name + BucketClaim.uid.
 VAST_MAX_BUCKET_NAME_LENGTH = 63
 K8S_UID_LENGTH = 36
+
+# Random uid create retries when VMS rejects a colliding uid in the pool.
+_UID_CREATE_RETRIES = 16
+
+# Omit uid on local user create (ORION uidNumber optional). Below this → set userUidPool.
+_OMIT_UID_MIN_VMS = SemVer.loads_fuzzy("5.4.0")
 
 _LIFECYCLE_ACTION_KEYS = (
     "expiration_days",
@@ -46,6 +64,8 @@ _PARAM_SOURCE_BUCKET = f"{_ANNOTATION_PREFIX}sourceBucket"
 _PARAM_BLOCKING_CLONES = f"{_ANNOTATION_PREFIX}blockingClones"
 _PARAM_BUCKET_OWNER_ENFORCED = f"{_ANNOTATION_PREFIX}bucketOwnerEnforced"
 _PARAM_CLAIM_MAX_SIZE = f"{_ANNOTATION_PREFIX}maxSize"
+# BucketClass parameter (not a claim annotation — claims cannot enable clones).
+_PARAM_ALLOW_CLONES = "allow_clones"
 
 __all__ = [
     "BucketProvisionBase",
@@ -127,7 +147,7 @@ def parse_lifecycle_rules(raw, bucket_name):
 @dataclass
 class CreateBucketParams:
     root_export: str
-    scheme: str = "http"
+    scheme: str = "https"
     # Exactly one of vip_pool_name or vip_pool_fqdn (see validate_vip_pool_endpoint_params).
     vip_pool_name: Optional[str] = None
     vip_pool_fqdn: Optional[str] = None
@@ -137,6 +157,8 @@ class CreateBucketParams:
     blocking_clones: bool = False
     bucket_owner_enforced: bool = True
     owner: OwnerSpec = field(default_factory=OwnerSpec)
+    # None → omit uid (VMS assigns); set → random uid in pool range.
+    uid_pool: Optional[UserUidPool] = None
     remaining_parameters: dict = field(default_factory=dict)
 
 
@@ -152,6 +174,23 @@ def validate_vip_pool_endpoint_params(vip_pool_name=None, vip_pool_fqdn=None):
             INVALID_ARGUMENT,
             "either vip_pool_name or vip_pool_fqdn must be provided.",
         )
+
+
+def resolve_bucket_scheme(raw) -> str:
+    """Normalize BucketClass scheme; default https. Empty/missing → https."""
+    scheme = (raw or "https").strip().lower()
+    if scheme not in ("http", "https"):
+        raise Abort(
+            INVALID_ARGUMENT,
+            f"scheme must be 'http' or 'https', got {scheme!r}",
+        )
+    if scheme == "http":
+        logger.warning(
+            "COSI bucket endpoint scheme is http; S3 credentials and object data "
+            "will be sent in cleartext. Set scheme to https unless the VIP pool "
+            "does not serve TLS."
+        )
+    return scheme
 
 
 def resolve_vip_pool_endpoint(
@@ -182,11 +221,12 @@ def parse_create_bucket_params(name: str, parameters: dict) -> CreateBucketParam
     vip_pool_name = parameters.pop("vip_pool_name", None) or None
     vip_pool_fqdn = parameters.pop("vip_pool_fqdn", None) or None
     validate_vip_pool_endpoint_params(vip_pool_name, vip_pool_fqdn)
-    scheme = parameters.pop("scheme", "http")
+    scheme = resolve_bucket_scheme(parameters.pop("scheme", None))
     lifecycle_rules_raw = parameters.pop("lifecycle_rules", None)
 
     try:
         owner = resolve_owner(parameters, bucket_name=name)
+        uid_pool = parse_user_uid_pool(parameters)
     except OwnerConfigError as exc:
         raise Abort(INVALID_ARGUMENT, str(exc)) from exc
 
@@ -219,10 +259,19 @@ def parse_create_bucket_params(name: str, parameters: dict) -> CreateBucketParam
     source_bucket = parameters.pop(_PARAM_SOURCE_BUCKET, None)
     blocking_raw = parameters.pop(_PARAM_BLOCKING_CLONES, None)
     owner_raw = parameters.pop(_PARAM_BUCKET_OWNER_ENFORCED, None)
+    allow_clones_raw = parameters.pop(_PARAM_ALLOW_CLONES, None)
+    allow_clones = False
+    if allow_clones_raw is not None and str(allow_clones_raw).strip() != "":
+        allow_clones = yesno_to_bool(str(allow_clones_raw))
 
     blocking_clones = False
     bucket_owner_enforced = True
     if source_bucket:
+        if not allow_clones:
+            raise Abort(
+                INVALID_ARGUMENT,
+                f"bucket clones require BucketClass parameter {_PARAM_ALLOW_CLONES}=true",
+            )
         if blocking_raw is not None:
             blocking_clones = yesno_to_bool(str(blocking_raw))
         if owner_raw is not None:
@@ -253,6 +302,7 @@ def parse_create_bucket_params(name: str, parameters: dict) -> CreateBucketParam
         blocking_clones=blocking_clones,
         bucket_owner_enforced=bucket_owner_enforced,
         owner=owner,
+        uid_pool=uid_pool,
         remaining_parameters=remaining,
     )
 
@@ -267,6 +317,7 @@ def provision_bucket_view(vms_session: VmsSession, name: str, params: CreateBuck
             blocking_clones=params.blocking_clones,
             bucket_owner_enforced=params.bucket_owner_enforced,
             owner=params.owner,
+            uid_pool=params.uid_pool,
             remaining_parameters=params.remaining_parameters,
         ).build()
     return EmptyBucketBuilder(
@@ -274,6 +325,7 @@ def provision_bucket_view(vms_session: VmsSession, name: str, params: CreateBuck
         name=name,
         root_export=params.root_export,
         owner=params.owner,
+        uid_pool=params.uid_pool,
         remaining_parameters=params.remaining_parameters,
     ).build()
 
@@ -322,14 +374,53 @@ class BucketProvisionBase:
     name: str
     root_export: str
     owner: OwnerSpec = field(default_factory=OwnerSpec)
+    uid_pool: Optional[UserUidPool] = None
     remaining_parameters: dict = field(default_factory=dict)
 
     def _ensure_bucket_user(self, tenant_id):
         # Cluster-admin secrets omit tenant:. Pin UDB user to view_policy
         # tenant so keys resolve on the same tenant as the view.
-        self.vms_session.users.ensure(
-            name=self.name, uid=randint(50000, 60000), tenant_id=tenant_id
-        )
+        # No pool → omit uid (VAST ≥ 5.4). Pool → random in [min, min+count),
+        # skip UIDs already tried this call so retries do not re-roll the same.
+        ensure_kwargs = dict(name=self.name, tenant_id=tenant_id)
+        if self.uid_pool is None:
+            sw_version = self.vms_session.versions.get_sw_version()
+            if sw_version < _OMIT_UID_MIN_VMS:
+                raise Abort(
+                    FAILED_PRECONDITION,
+                    "Creating managed bucket owner without uid requires "
+                    f"VAST >= 5.4.0 (got {sw_version.dumps()}); set BucketClass "
+                    "user_uid_min/user_uid_count (Helm userUidPool) on older clusters",
+                )
+            self.vms_session.users.ensure(**ensure_kwargs)
+            return
+
+        pool = self.uid_pool
+        tried: set[int] = set()
+        last_error = None
+        attempts = min(_UID_CREATE_RETRIES, pool.count)
+        for _ in range(attempts):
+            uid = randint(pool.min, pool.hi)
+            while uid in tried:
+                uid = randint(pool.min, pool.hi)
+            tried.add(uid)
+            try:
+                self.vms_session.users.ensure(uid=uid, **ensure_kwargs)
+                return
+            except ApiError as exc:
+                response = exc.response
+                if (
+                    response is None
+                    or response.status_code != 400
+                    or not is_uid_collision_message(response.text or "")
+                ):
+                    raise
+                last_error = exc
+        raise Abort(
+            ABORTED,
+            f"Failed to create user {self.name!r}: uid collision in "
+            f"[{pool.min}, {pool.hi + 1}) after {len(tried)} attempts",
+        ) from last_error
 
     def _resolve_bucket_owner(self, tenant_id) -> str:
         if self.owner.is_managed:
@@ -411,10 +502,45 @@ class CloneBucketBuilder(BucketProvisionBase):
     def dest_path(self) -> str:
         return View.bucket_path(self.root_export, self.name)
 
+    def _assert_source_driver_provisioned(self, source_view):
+        """Reject sources whose path is not the driver path for this class root_export."""
+        expected_path = View.bucket_path(self.root_export, self.source_bucket)
+        actual = (getattr(source_view, "path", None) or "").rstrip("/")
+        if actual != expected_path.rstrip("/"):
+            raise Abort(
+                INVALID_ARGUMENT,
+                f"source bucket {self.source_bucket!r} path {actual!r} is not "
+                f"the driver path for root_export {self.root_export!r} "
+                f"(expected {expected_path!r})",
+            )
+
+    def _assert_source_bucket_owner_context(self, source_view):
+        """Require source view owner to match this class's bucket-owner mode."""
+        src_owner = (getattr(source_view, "bucket_owner", None) or "").strip()
+        if self.owner.is_managed:
+            # Driver-managed COSI buckets use bucket_owner == S3 bucket name.
+            if src_owner != self.source_bucket:
+                raise Abort(
+                    INVALID_ARGUMENT,
+                    f"source bucket {self.source_bucket!r} bucket_owner {src_owner!r} "
+                    f"is not in driver-managed owner context "
+                    f"(expected {self.source_bucket!r})",
+                )
+            return
+        if src_owner != self.owner.username:
+            raise Abort(
+                INVALID_ARGUMENT,
+                f"source bucket {self.source_bucket!r} bucket_owner {src_owner!r} "
+                f"does not match BucketClass bucket_owner {self.owner.username!r}",
+            )
+
     def build(self):
         source_view = self.vms_session.views.one(bucket=self.source_bucket)
         if not source_view:
             raise Abort(NOT_FOUND, f"Unknown source bucket: {self.source_bucket}")
+
+        self._assert_source_driver_provisioned(source_view)
+        self._assert_source_bucket_owner_context(source_view)
 
         remaining = dict(self.remaining_parameters)
         view_policy_name = remaining.pop("view_policy", "s3_default_policy")

@@ -5,8 +5,8 @@ import time
 from unittest.mock import MagicMock, patch
 
 import pytest
-from easypy.bunch import bunchify
-from easypy.sync import TimeoutException
+from vast_csi.common.bunch import bunchify
+from vast_csi.common.exceptions import TimeoutException
 
 from vast_csi.exceptions import TaskFailed
 from vast_csi.session import wait as wait_mod
@@ -49,7 +49,7 @@ def _task(
 
 
 def _run_wait_until_done(timeout, pred, sleep=0.5, **kwargs):
-    """Minimal easypy.wait stand-in for unit tests (no real sleeping)."""
+    """Minimal wait stand-in for unit tests (no real sleeping)."""
     for is_final in (False, True):
         try:
             try:

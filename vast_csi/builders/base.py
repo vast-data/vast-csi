@@ -3,8 +3,8 @@ import json
 from abc import ABC
 from typing import Optional, TypeVar, Tuple
 from vast_csi.csi_types import INVALID_ARGUMENT
-from easypy.bunch import Bunch
-from easypy.humanize import yesno_to_bool
+from vast_csi.common.bunch import Bunch
+from vast_csi.utils import yesno_to_bool
 
 from vast_csi.exceptions import Abort, MissingParameter
 from vast_csi.utils import is_valid_ip, get_random_fqdn_prefix, is_ver_nfs4_present

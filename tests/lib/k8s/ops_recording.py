@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
-from lib.logging import logger
+from vast_csi.logging import logger
 
 from lib.constants import CSI_NAMESPACE, MGMT_SECRET
 

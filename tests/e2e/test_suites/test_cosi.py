@@ -6,11 +6,11 @@ import json
 from tempfile import gettempdir
 
 import pytest
-from easypy.bunch import Bunch
-from easypy.random import random_nice_name
-from easypy.semver import SemVer
-from easypy.timing import wait
-from easypy.units import MINUTE, GiB
+from vast_csi.common.bunch import Bunch
+from lib.random_names import random_nice_name
+from vast_csi.common.semver import SemVer
+from vast_csi.common.timing import wait
+from vast_csi.common.units import MINUTE, GiB
 from plumbum.commands.processes import ProcessExecutionError
 
 from lib.builders.cosi import (
@@ -44,8 +44,17 @@ def _awscli_pod(name, *, secret_name=None, flat_name=None):
 
 
 def _loopback_endpoint(system, endpoint: str) -> str:
-    if system.clusters.is_loopback:
-        return endpoint.replace(":80", ":9090")
+    """Map COSI bucket endpoint onto the loopback S3 datapath (HTTP :9090).
+
+    BucketClass default scheme is https→:443 (http→:80). Loopback VAST does not
+    serve those VIP ports from the test pod network; S3 is on HTTP :9090.
+    """
+    if not system.clusters.is_loopback:
+        return endpoint
+    endpoint = endpoint.replace("https://", "http://", 1)
+    for port in (":443", ":80"):
+        if port in endpoint:
+            return endpoint.replace(port, ":9090", 1)
     return endpoint
 
 
@@ -369,63 +378,73 @@ def test_cosi_lifecycle_rules(system, k8s):
 @pytest.mark.e2e
 @pytest.mark.cosi
 def test_cosi_bucket_clone(system, k8s):
-    """Writable clone via cosi.vastdata.com/sourceBucket (VCSI-325)."""
+    """Writable clone via cosi.vastdata.com/sourceBucket (requires allow_clones)."""
     suffix = random_nice_name(max_length=20)
+    # COSI bucket name = BucketClass name + claim UID (36); class name must be ≤27.
+    bc_name = f"vbc-cln-{suffix}"
     src_claim = f"vastdata-bc-src-{suffix}"
     clone_claim = f"vastdata-bc-clone-{suffix}"
     cli_pod = f"awscli-cosi-clone-{suffix}"
     tmp_file = f"{gettempdir()}/cosi_clone_test"
 
-    k8s.bucketclaims.create(
-        BucketClaimBuilder.new(name=src_claim, bucket_class_name=DEFAULT_BUCKET_CLASS)
+    k8s.bucketclasses.create(
+        BucketClassBuilder.new(
+            name=bc_name, **_default_bucketclass_params(allow_clones="true")
+        )
     )
-    k8s.bucketclaims.wait(timeout=MINUTE * 3, name=src_claim)
-    src_creds, _, _, src_ba = _grant_and_read_bucketinfo(
-        k8s, system, claim_name=src_claim, suffix=f"src-{suffix}"
-    )
-    source_bucket = src_creds.spec.bucketName
+    try:
+        k8s.bucketclaims.create(
+            BucketClaimBuilder.new(name=src_claim, bucket_class_name=bc_name)
+        )
+        k8s.bucketclaims.wait(timeout=MINUTE * 3, name=src_claim)
+        src_creds, _, _, src_ba = _grant_and_read_bucketinfo(
+            k8s, system, claim_name=src_claim, suffix=f"src-{suffix}"
+        )
+        source_bucket = src_creds.spec.bucketName
 
-    # Seed an object on the source before cloning.
-    k8s.pods.create(_awscli_pod(cli_pod))
-    k8s.pods.wait(name=cli_pod)
-    src_cli = _aws_cli(
-        src_creds.spec.secretS3.accessKeyID,
-        src_creds.spec.secretS3.accessSecretKey,
-        src_creds.spec.secretS3.endpoint,
-    )
-    k8s.pods.exec(cli_pod, f"/bin/sh -c 'echo source-data > {tmp_file}'")
-    res = k8s.pods.exec(
-        cli_pod, f"/bin/sh -c '{src_cli} cp {tmp_file} s3://{source_bucket}/from-source'"
-    )
-    assert "Completed" in res
+        # Seed an object on the source before cloning.
+        k8s.pods.create(_awscli_pod(cli_pod))
+        k8s.pods.wait(name=cli_pod)
+        src_cli = _aws_cli(
+            src_creds.spec.secretS3.accessKeyID,
+            src_creds.spec.secretS3.accessSecretKey,
+            src_creds.spec.secretS3.endpoint,
+        )
+        k8s.pods.exec(cli_pod, f"/bin/sh -c 'echo source-data > {tmp_file}'")
+        res = k8s.pods.exec(
+            cli_pod, f"/bin/sh -c '{src_cli} cp {tmp_file} s3://{source_bucket}/from-source'"
+        )
+        assert "Completed" in res
 
-    k8s.bucketclaims.create(
-        BucketClaimBuilder.new(name=clone_claim, bucket_class_name=DEFAULT_BUCKET_CLASS)
-        .with_source_bucket(source_bucket, blocking=True)
-    )
-    k8s.bucketclaims.wait(timeout=MINUTE * 5, name=clone_claim)
+        k8s.bucketclaims.create(
+            BucketClaimBuilder.new(name=clone_claim, bucket_class_name=bc_name)
+            .with_source_bucket(source_bucket, blocking=True)
+        )
+        k8s.bucketclaims.wait(timeout=MINUTE * 5, name=clone_claim)
 
-    clone_creds, _, _, clone_ba = _grant_and_read_bucketinfo(
-        k8s, system, claim_name=clone_claim, suffix=f"clone-{suffix}"
-    )
-    clone_bucket = clone_creds.spec.bucketName
-    assert clone_bucket != source_bucket
+        clone_creds, _, _, clone_ba = _grant_and_read_bucketinfo(
+            k8s, system, claim_name=clone_claim, suffix=f"clone-{suffix}"
+        )
+        clone_bucket = clone_creds.spec.bucketName
+        assert clone_bucket != source_bucket
 
-    clone_cli = _aws_cli(
-        clone_creds.spec.secretS3.accessKeyID,
-        clone_creds.spec.secretS3.accessSecretKey,
-        clone_creds.spec.secretS3.endpoint,
-    )
-    listed = k8s.pods.exec(
-        cli_pod, f"/bin/sh -c '{clone_cli} ls s3://{clone_bucket}/'"
-    )
-    assert "from-source" in listed
-    _s3_put_ok(k8s, cli_pod, clone_cli, clone_bucket, tmp_file)
+        clone_cli = _aws_cli(
+            clone_creds.spec.secretS3.accessKeyID,
+            clone_creds.spec.secretS3.accessSecretKey,
+            clone_creds.spec.secretS3.endpoint,
+        )
+        listed = k8s.pods.exec(
+            cli_pod, f"/bin/sh -c '{clone_cli} ls s3://{clone_bucket}/'"
+        )
+        assert "from-source" in listed
+        _s3_put_ok(k8s, cli_pod, clone_cli, clone_bucket, tmp_file)
 
-    _revoke_access(k8s, clone_ba)
-    _delete_claim(k8s, clone_claim)
-    _revoke_access(k8s, src_ba)
-    _delete_claim(k8s, src_claim)
+        _revoke_access(k8s, clone_ba)
+        _delete_claim(k8s, clone_claim)
+        _revoke_access(k8s, src_ba)
+        _delete_claim(k8s, src_claim)
+    finally:
+        k8s.bucketclasses.delete(name=bc_name, namespace=None, wait=False)
 
 
 @pytest.mark.e2e
@@ -445,8 +464,12 @@ def test_cosi_force_credentials(system, k8s):
     cli_pod = f"awscli-cosi-force-{suffix}"
     tmp_file = f"{gettempdir()}/cosi_force_test"
 
-    access_key = "VCSI326FORCEKEY00001"
-    secret_key = "vcsi326forcekeabcdefghijklmnopqrstuvwxyz"
+    # Unique per run: a fixed key left on another UDB user from a prior failed
+    # run makes Grant return ALREADY_EXISTS, and the COSI sidecar then nil-panics
+    # on that error (crash-loop → no credentials Secret for this or later tests).
+    key_token = "".join(c for c in suffix.upper() if c.isalnum())
+    access_key = (key_token + "0" * 20)[:20]
+    secret_key = (key_token.lower() + "a" * 40)[:40]
     k8s.secrets.create(
         "default",
         name=input_secret,

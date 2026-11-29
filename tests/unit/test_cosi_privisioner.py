@@ -2,12 +2,20 @@ import json
 import pytest
 import grpc
 from unittest.mock import MagicMock, patch
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
+from vast_csi.common.semver import SemVer
+
 from vast_csi.exceptions import Abort, ApiError, MissingParameter
 from vast_csi.builders.cosi import (
     parse_create_bucket_params,
     parse_lifecycle_rules,
     resolve_vip_pool_endpoint,
+)
+from vast_csi.cosi_owner import (
+    OwnerConfigError,
+    UserUidPool,
+    is_uid_collision_message,
+    parse_user_uid_pool,
 )
 from vast_csi.plugins.cosi import (
     SECRET_NAME_PARAM,
@@ -169,6 +177,53 @@ class TestParseCreateBucketParamsNamespaced:
         assert params.remaining_parameters["view_policy"] == "default"
 
 
+class TestParseUserUidPool:
+    def test_both_omitted(self):
+        assert parse_user_uid_pool({}) is None
+        assert parse_user_uid_pool({"user_uid_min": "", "user_uid_count": ""}) is None
+
+    def test_both_set(self):
+        pool = parse_user_uid_pool({"user_uid_min": "20000", "user_uid_count": "10000"})
+        assert pool == UserUidPool(min=20000, count=10000)
+        assert pool.hi == 29999
+
+    def test_one_set_rejected(self):
+        with pytest.raises(OwnerConfigError, match="both"):
+            parse_user_uid_pool({"user_uid_min": "20000"})
+        with pytest.raises(OwnerConfigError, match="both"):
+            parse_user_uid_pool({"user_uid_count": "10000"})
+
+    def test_invalid_count(self):
+        with pytest.raises(OwnerConfigError, match="user_uid_count"):
+            parse_user_uid_pool({"user_uid_min": "1", "user_uid_count": "0"})
+
+    def test_uid_collision_needle(self):
+        assert is_uid_collision_message(
+            '{"non_field_errors":["User with the same uid already exists '
+            'in that VAST provider."]}'
+        )
+        assert not is_uid_collision_message("uid field is required")
+        assert not is_uid_collision_message("user already exists")
+
+    def test_pool_stripped_from_remaining(self):
+        params = parse_create_bucket_params("bucket", {
+            **COMMON_PARAMS,
+            "user_uid_min": "20000",
+            "user_uid_count": "10000",
+        })
+        assert params.uid_pool == UserUidPool(min=20000, count=10000)
+        assert "user_uid_min" not in params.remaining_parameters
+        assert "user_uid_count" not in params.remaining_parameters
+
+    def test_one_set_via_create_params_is_invalid_argument(self):
+        with pytest.raises(Abort) as ctx:
+            parse_create_bucket_params("bucket", {
+                **COMMON_PARAMS,
+                "user_uid_min": "20000",
+            })
+        assert ctx.value.code == grpc.StatusCode.INVALID_ARGUMENT
+
+
 class TestParseLifecycleRules:
     def test_parse_multi_rule_and_default_names(self):
         raw = json.dumps([
@@ -250,6 +305,7 @@ class TestCosiProvisionerSuite:
             ("views", "create", view),
             ("users", "one", None),
             ("users", "create", None),
+            ("versions", "get_sw_version", SemVer.loads_fuzzy("5.4.0")),
             ("viewpolicies", "one", Bunch(id=1, tenant_id=1, tenant_name="default")),
             ("quospolicies", "one", Bunch(id=1, tenant_id=1)),
             ("quotas", "one", existing_quota),
@@ -335,7 +391,7 @@ class TestCosiProvisionerSuite:
             "create_dir": True,
         }
         ensure_user_kwargs = session.users.create.call_args.kwargs
-        assert 50000 <= ensure_user_kwargs.pop("uid") <= 60000
+        assert "uid" not in ensure_user_kwargs
         assert ensure_user_kwargs == {
             "name": "test-bucket",
             "tenant_id": 1,
@@ -343,6 +399,123 @@ class TestCosiProvisionerSuite:
         }
         session.users.one.assert_called_with(name="test-bucket", tenant_id=1, api_ver=None)
         session.quotas.ensure.assert_not_called()
+
+    def test_create_bucket_with_uid_pool(self, vms_session_with_mocked_resources_factory):
+        params = COMMON_PARAMS.copy()
+        params["user_uid_min"] = "20000"
+        params["user_uid_count"] = "10000"
+        _, session = self._create_bucket(
+            name="uid-pool-bucket",
+            parameters=params,
+            vms_factory=vms_session_with_mocked_resources_factory,
+        )
+        ensure_user_kwargs = session.users.create.call_args.kwargs
+        assert 20000 <= ensure_user_kwargs.pop("uid") < 30000
+        assert ensure_user_kwargs == {
+            "name": "uid-pool-bucket",
+            "tenant_id": 1,
+            "api_ver": None,
+        }
+        session.versions.get_sw_version.assert_not_called()
+
+    def test_omit_uid_fails_on_old_vms(self, vms_session_with_mocked_resources_factory):
+        params = COMMON_PARAMS.copy()
+        session = self._build_create_session(
+            "old-vms-bucket", params, vms_session_with_mocked_resources_factory
+        )
+        session.versions.get_sw_version.return_value = SemVer.loads_fuzzy("5.3.2")
+        with pytest.raises(Abort) as ctx:
+            CosiProvisioner().DriverCreateBucket(
+                name="old-vms-bucket", parameters=params, vms_session=session
+            )
+        assert ctx.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert "5.4.0" in ctx.value.message
+        assert "userUidPool" in ctx.value.message
+        session.users.create.assert_not_called()
+
+    def test_uid_pool_ok_on_old_vms(self, vms_session_with_mocked_resources_factory):
+        params = COMMON_PARAMS.copy()
+        params["user_uid_min"] = "20000"
+        params["user_uid_count"] = "10000"
+        session = self._build_create_session(
+            "old-vms-pool", params, vms_session_with_mocked_resources_factory
+        )
+        session.versions.get_sw_version.return_value = SemVer.loads_fuzzy("5.3.2")
+        CosiProvisioner().DriverCreateBucket(
+            name="old-vms-pool", parameters=params, vms_session=session
+        )
+        ensure_user_kwargs = session.users.create.call_args.kwargs
+        assert 20000 <= ensure_user_kwargs["uid"] < 30000
+        session.versions.get_sw_version.assert_not_called()
+
+    def test_create_bucket_uid_collision_retries(
+        self, vms_session_with_mocked_resources_factory
+    ):
+        params = COMMON_PARAMS.copy()
+        params["user_uid_min"] = "50000"
+        params["user_uid_count"] = "2"
+        collision = MagicMock()
+        collision.status_code = 400
+        collision.text = (
+            '{"non_field_errors":["User with the same uid already exists '
+            'in that VAST provider."]}'
+        )
+        calls = {"n": 0}
+        tried_uids = []
+
+        def create_side_effect(**kwargs):
+            calls["n"] += 1
+            tried_uids.append(kwargs["uid"])
+            if calls["n"] == 1:
+                raise ApiError(response=collision)
+            return Bunch(id=1, name=kwargs["name"], uid=kwargs.get("uid"))
+
+        session = self._build_create_session(
+            "retry-uid", params, vms_session_with_mocked_resources_factory
+        )
+        session.users.create = MagicMock(side_effect=create_side_effect)
+        # users.ensure calls one then create — keep one returning None
+        CosiProvisioner().DriverCreateBucket(
+            name="retry-uid", parameters=params, vms_session=session
+        )
+        assert session.users.create.call_count == 2
+        assert tried_uids[0] != tried_uids[1]
+        assert set(tried_uids) <= {50000, 50001}
+
+    def test_uid_collision_skips_already_tried_uid(
+        self, vms_session_with_mocked_resources_factory, monkeypatch
+    ):
+        """Retry must not re-submit a uid already rejected this call."""
+        params = COMMON_PARAMS.copy()
+        params["user_uid_min"] = "50000"
+        params["user_uid_count"] = "2"
+        collision = MagicMock()
+        collision.status_code = 400
+        collision.text = (
+            '{"non_field_errors":["User with the same uid already exists '
+            'in that VAST provider."]}'
+        )
+        # First draw 50000 (collides). Next draws 50000 again (skip), then 50001.
+        draws = iter([50000, 50000, 50001])
+        monkeypatch.setattr(
+            "vast_csi.builders.cosi.randint", lambda *_a, **_k: next(draws)
+        )
+        tried_uids = []
+
+        def create_side_effect(**kwargs):
+            tried_uids.append(kwargs["uid"])
+            if kwargs["uid"] == 50000:
+                raise ApiError(response=collision)
+            return Bunch(id=1, name=kwargs["name"], uid=kwargs["uid"])
+
+        session = self._build_create_session(
+            "skip-tried-uid", params, vms_session_with_mocked_resources_factory
+        )
+        session.users.create = MagicMock(side_effect=create_side_effect)
+        CosiProvisioner().DriverCreateBucket(
+            name="skip-tried-uid", parameters=params, vms_session=session
+        )
+        assert tried_uids == [50000, 50001]
 
     def test_create_bucket_pins_managed_user_to_view_policy_tenant(
         self, vms_session_with_mocked_resources_factory
@@ -368,6 +541,7 @@ class TestCosiProvisionerSuite:
             ("views", "create", view),
             ("users", "one", None),
             ("users", "create", None),
+            ("versions", "get_sw_version", SemVer.loads_fuzzy("5.4.0")),
             ("viewpolicies", "one", Bunch(id=99, tenant_id=tenant_id, tenant_name="700d2f-1")),
             ("quospolicies", "one", None),
             ("quotas", "one", None),
@@ -379,7 +553,7 @@ class TestCosiProvisionerSuite:
         )
         assert res.bucket_id.startswith(f"{bucket_name}@{tenant_id}@")
         create_kwargs = session.users.create.call_args.kwargs
-        create_kwargs.pop("uid")
+        assert "uid" not in create_kwargs
         assert create_kwargs == {
             "name": bucket_name,
             "tenant_id": tenant_id,
@@ -702,6 +876,7 @@ class TestCosiProvisionerSuite:
             ("views", "create", view),
             ("users", "one", None),
             ("users", "create", Bunch(id=9, name="test-bucket")),
+            ("versions", "get_sw_version", SemVer.loads_fuzzy("5.4.0")),
             ("viewpolicies", "one", Bunch(id=1, tenant_id=1, tenant_name="default")),
             ("quospolicies", "one", Bunch(id=1, tenant_id=1)),
             ("s3lifecyclerules", "ensure", Bunch(id=1)),
@@ -739,8 +914,11 @@ class TestCosiProvisionerSuite:
         names = [c.kwargs["name"] for c in session.s3lifecyclerules.ensure.call_args_list]
         assert names == ["cosi-test-bucket-0", "expire-tmp"]
 
-    def test_delete_bucket_deletes_lifecycle_rules(self, vms_session_with_mocked_resources_factory):
+    def test_delete_bucket_deletes_lifecycle_rules(
+        self, vms_session_with_mocked_resources_factory, mock_clear_cosi_bucket_finalizer
+    ):
         view = _view_bunch("test-bucket")
+        bucket_id = "test-bucket@1@http://172.0.0.1:80"
         session = vms_session_with_mocked_resources_factory(
             ("views", "one", view),
             ("globalsnapstreams", "ensure_snapshot_stream_deleted", None),
@@ -759,7 +937,7 @@ class TestCosiProvisionerSuite:
 
         CosiProvisioner().DriverDeleteBucket(
             vms_session=session,
-            bucket_id="test-bucket@1@http://172.0.0.1:80",
+            bucket_id=bucket_id,
             delete_context=None,
         )
 
@@ -768,6 +946,44 @@ class TestCosiProvisionerSuite:
         session.quotas.delete.assert_called_once_with(name="test-bucket", tenant_id="1")
         session.users.delete.assert_called_once_with(name="test-bucket", tenant_id="1")
         assert order == ["user", "rules", "view", "folders"]
+        mock_clear_cosi_bucket_finalizer.assert_called_once_with(bucket_id)
+
+    def test_delete_bucket_fails_when_finalizer_clear_fails(
+        self, vms_session_with_mocked_resources_factory, mock_clear_cosi_bucket_finalizer
+    ):
+        """Clear failure fails DeleteBucket so sidecar retries."""
+
+        class _RpcUnavailable(grpc.RpcError):
+            def code(self):
+                return grpc.StatusCode.UNAVAILABLE
+
+            def details(self):
+                return "extensions down"
+
+        mock_clear_cosi_bucket_finalizer.side_effect = _RpcUnavailable()
+        view = _view_bunch("test-bucket")
+        bucket_id = "test-bucket@1@http://172.0.0.1:80"
+        session = vms_session_with_mocked_resources_factory(
+            ("views", "one", view),
+            ("globalsnapstreams", "ensure_snapshot_stream_deleted", None),
+            ("snapshots", "delete", None),
+            ("s3lifecyclerules", "delete_many", None),
+            ("folders", "delete", None),
+            ("views", "delete_by_id", None),
+            ("quotas", "delete", None),
+            ("users", "delete", None),
+        )
+
+        with pytest.raises(Abort) as ctx:
+            CosiProvisioner().DriverDeleteBucket(
+                vms_session=session,
+                bucket_id=bucket_id,
+                delete_context=None,
+            )
+
+        mock_clear_cosi_bucket_finalizer.assert_called_once_with(bucket_id)
+        assert ctx.value.code == grpc.StatusCode.UNAVAILABLE
+        session.quotas.delete.assert_called_once_with(name="test-bucket", tenant_id="1")
 
     def test_delete_bucket_ok_when_lifecycle_rules_already_gone(
         self, vms_session_with_mocked_resources_factory

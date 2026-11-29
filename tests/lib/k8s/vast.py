@@ -1,5 +1,5 @@
-from easypy.units import MINUTE
-from lib.logging import logger
+from vast_csi.common.units import MINUTE
+from vast_csi.logging import logger
 
 from lib.k8s._base import KubernetesResource
 from lib.constants import CSI_NAMESPACE

@@ -89,13 +89,13 @@ def serve(plugin: str = None, addons: str = ""):
 
     patch_traceback_format()
     CONF = Config()
-    init_logging(level=CONF.log_level)
+    init_logging(level=CONF.log_level, fmt=CONF.log_format)
     logger.info("%s: %s (%s)", CONF.plugin_name, CONF.plugin_version, CONF.git_commit)
-
     if not CONF.ssl_verify:
         import urllib3
 
-        urllib3.disable_warnings()
+        # Pin owns CERT_NONE; still pass verify=False to requests — mute per-request spam.
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     if CONF.metrics_enabled:
         # Automatically enable xprt metrics only for NFS driver (plugin="csi")

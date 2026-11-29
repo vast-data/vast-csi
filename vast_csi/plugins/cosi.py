@@ -27,7 +27,11 @@ from vast_csi.builders.cosi import (
 )
 from vast_csi.csi_types import GRPC_TO_CSI, INTERNAL, INVALID_ARGUMENT
 from vast_csi.exceptions import Abort
-from vast_csi.extensions_client import resolve_cosi_bucket_auth, resolve_secret
+from vast_csi.extensions_client import (
+    clear_cosi_bucket_finalizer,
+    resolve_cosi_bucket_auth,
+    resolve_secret,
+)
 from vast_csi.plugins.base import Instrumented
 from vast_csi.configuration import Config
 from vast_csi.cosi_credentials import grant_bucket_access, revoke_bucket_access
@@ -142,6 +146,13 @@ class CosiProvisioner(cosi_grpc.ProvisionerServicer, Instrumented):
         if trash_path is not None:
             vms_session.folders.delete(trash_path, trash_tenant)
         vms_session.quotas.delete(name=parsed.name, tenant_id=parsed.tenant_id)
+        # Fail DeleteBucket if clear fails so the sidecar retries until the
+        # Terminating Bucket's protection finals are stripped (VAST delete is
+        # idempotent). Live Buckets are skipped server-side.
+        try:
+            clear_cosi_bucket_finalizer(bucket_id)
+        except grpc.RpcError as exc:
+            raise _abort_from_rpc(exc) from exc
         return types.DriverDeleteBucketResp()
 
     def DriverGrantBucketAccess(self, vms_session, bucket_id, name, parameters=None):
@@ -155,8 +166,10 @@ class CosiProvisioner(cosi_grpc.ProvisionerServicer, Instrumented):
         )
 
     def DriverRevokeBucketAccess(
-        self, vms_session, bucket_id, account_id, revoke_access_context=None
+        self, vms_session, bucket_id, account_id=None, revoke_access_context=None
     ):
+        # account_id optional: stock sidecar may revoke before status.accountId
+        # is written (BA deleted mid-grant); empty id is success no-op.
         # revoke_access_context: COSI request field; unused (no proven sidecar
         # owner echo). Managed revoke uses bucket_id when the view is gone.
         parsed = BucketId.parse(bucket_id)

@@ -223,7 +223,7 @@ OPERATOR_CHART_DIRS := \
 	charts/vastcsi-operator/crd-charts/vastvolumereplication
 CHART_TEMPLATE_ARGS := --set endpoint=render-smoke
 
-.PHONY: chart-deps chart-deps-update chart-lint chart-template render-smoke operator-chart-deps
+.PHONY: chart-deps chart-deps-update chart-lint chart-template render-smoke operator-chart-deps verify-operator-image
 chart-deps: ## Vendor vast-common from charts/common into public Helm charts
 	@set -e; for chart in $(PUBLIC_CHART_DIRS); do \
 		echo "Building Helm dependencies for $$chart"; \
@@ -256,6 +256,10 @@ chart-template: chart-deps ## Render public Helm charts as a smoke test
 	done
 
 render-smoke: chart-template ## Alias for chart-template
+
+verify-operator-image: ## Extract charts from IMAGE_TAG and helm-template (catches missing vast-common in image)
+	@$(call check_required_env,IMAGE_TAG)
+	@$(CURDIR)/scripts/verify_operator_image.sh
 
 start-minikube: ## Start Minikube cluster
 	@$(call check_required_env,MINIKUBE_DRIVER)

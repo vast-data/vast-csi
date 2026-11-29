@@ -5,10 +5,10 @@ import random
 import string
 
 import pytest
-from easypy.collections import grouped
-from easypy.random import random_nice_name
-from easypy.timing import wait
-from easypy.units import MINUTE, GiB
+from vast_csi.common.iterables import grouped
+from lib.random_names import random_nice_name
+from vast_csi.common.timing import wait
+from vast_csi.common.units import MINUTE, GiB
 from plumbum import FG
 
 from lib.builders.helm.csi import VastCsiHelmValuesBuilder
@@ -20,12 +20,13 @@ from lib.constants import (
     MGMT_SECRET,
     NFS_MOUNT_OPTIONS,
     ROOT_EXPORT,
-    SNAPSHOT_CLASS,
+    NFS_SNAPSHOT_CLASS,
     VIEW_POLICY_NAME,
     VIPPOOL_NAME,
     nfs_storage_class,
 )
-from e2e.logging import logger
+from lib.logging import logger
+
 from e2e.test_suites.common import (
     assert_text_in_logs,
     container_env,
@@ -185,7 +186,7 @@ def test_nfs_snapshot_restore(system, k8s):
     vol_name = f"vol-restore-{suffix}"
     restore_pvc_name = f"pvc-restore-{suffix}"
     storage_class_name = nfs_storage_class()
-    snap_class = SNAPSHOT_CLASS
+    snap_class = NFS_SNAPSHOT_CLASS
 
     k8s.pvcs.create(PVCBuilder.new(name=vol_name, access_modes=["ReadWriteOnce"],
                                    storage_class_name=storage_class_name, storage="1Gi"))
@@ -261,7 +262,7 @@ def test_nfs_long_snapshot_name_truncates(system, k8s):
     snap_name = ("long-snap-" + pad * 60)[:63]
     vol_name = f"vol-long-{suffix}"
     storage_class_name = nfs_storage_class()
-    snap_class = SNAPSHOT_CLASS
+    snap_class = NFS_SNAPSHOT_CLASS
 
     # Formatted default name csi:{id}:{namespace}:{name} would exceed VMS 128-char limit.
     assert len(ns) + len(snap_name) + len("csi-") + 36 + 2 > 128
@@ -351,7 +352,12 @@ def test_nfs_retain_policy(k8s):
         error_msg=f"the pod {expected_pod_name!r} was not moved to the running state within the allotted period",
     )
 
-    date = read_in_pod(k8s, expected_pod_name, f"/shared/{expected_pod_name}")
+    # Pod Ready can race the first date write on a rebound Retain volume.
+    date = wait(
+        MINUTE,
+        lambda: read_in_pod(k8s, expected_pod_name, f"/shared/{expected_pod_name}"),
+        message=f"pod {expected_pod_name!r} wrote nothing to its retained volume",
+    )
     dt = parse_iso_date(date)
     assert isinstance(dt, datetime)
 
@@ -494,15 +500,33 @@ def test_nfs_local_volume_deletion(system, k8s):
         .result()
     )
 
+    controller_labels = {
+        "app": "csi-vast-controller",
+        "app.kubernetes.io/name": "vastcsi",
+    }
+
     system.clusters.ensure_trash_state(False)
     try:
         chart.upgrade(overridden_values)
-        env = container_env(
-            k8s,
-            container="csi-vast-plugin",
-            labels={"app": "csi-vast-controller"},
+
+        def _local_deletion_env():
+            return container_env(
+                k8s,
+                container="csi-vast-plugin",
+                labels=controller_labels,
+            )
+
+        # Confirm the rolled controller actually carries the override (not a
+        # stale Terminating pod still labeled Ready during helm reinstall).
+        env = wait(
+            2 * MINUTE,
+            lambda: (
+                e
+                if (e := _local_deletion_env()).get("X_CSI_DONT_USE_TRASH_API") == "true"
+                else None
+            ),
+            message="vastcsi controller never got X_CSI_DONT_USE_TRASH_API=true after helm upgrade",
         )
-        assert env.get("X_CSI_DONT_USE_TRASH_API") == "true"
         assert env.get("X_CSI_DELETION_MOUNT_OPTIONS") == "vers=3,nolock"
         assert env.get("X_CSI_DELETION_VIP_POOL_NAME") == VIPPOOL_NAME
         assert env.get("X_CSI_DELETION_VIEW_POLICY") == VIEW_POLICY_NAME
@@ -560,7 +584,7 @@ def test_nfs_local_volume_deletion(system, k8s):
         assert_text_in_logs(
             k8s,
             "Use local mounting to delete",
-            labels={"app": "csi-vast-controller"},
+            labels=controller_labels,
             container="csi-vast-plugin",
         )
         logger.info("Local NFS4 DeleteVolume verified")
@@ -570,7 +594,7 @@ def test_nfs_local_volume_deletion(system, k8s):
                 "controller plugin logs before helm restore:\n%s",
                 pod_logs(
                     k8s,
-                    labels={"app": "csi-vast-controller"},
+                    labels=controller_labels,
                     container="csi-vast-plugin",
                 ),
             )

@@ -10,21 +10,22 @@ import (
 	"sync"
 	"testing"
 
+	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
-	"k8s.io/client-go/tools/record"
 	objectstoragev1alpha1 "sigs.k8s.io/container-object-storage-interface/client/apis/objectstorage/v1alpha1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlzap "sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/vast-data/vast-csi/extensions-controller/internal/common/cosi"
+	"github.com/vast-data/vast-csi/extensions-controller/internal/common/k8s_client"
 )
 
 var (
@@ -59,7 +60,7 @@ func cosiClientCRDDir() string {
 
 func ensureCosiTestEnv() error {
 	cosiTestOnce.Do(func() {
-		logf.SetLogger(zap.New(zap.WriteTo(os.Stderr), zap.UseDevMode(true)))
+		logf.SetLogger(ctrlzap.New(ctrlzap.WriteTo(os.Stderr), ctrlzap.UseDevMode(true)))
 
 		cosiTestScheme = runtime.NewScheme()
 		_ = corev1.AddToScheme(cosiTestScheme)
@@ -91,11 +92,13 @@ func newTestClient(t *testing.T) client.Client {
 	return c
 }
 
-func newReconciler(c client.Client) *CredentialsFlattenerReconciler {
+func newReconciler(t *testing.T, c client.Client) *CredentialsFlattenerReconciler {
+	t.Helper()
 	return &CredentialsFlattenerReconciler{
-		Client:   c,
-		Scheme:   cosiTestScheme,
-		Recorder: record.NewFakeRecorder(32),
+		Client: c,
+		K8s:    k8s_client.NewK8sClient(c, zap.NewNop()),
+		Scheme: cosiTestScheme,
+		Events: newTestEventReporter(t),
 	}
 }
 
@@ -166,14 +169,18 @@ func TestSetupCredentialsFlattenerController(t *testing.T) {
 	if err != nil {
 		t.Fatalf("manager: %v", err)
 	}
-	if err := SetupCredentialsFlattenerController(mgr); err != nil {
+	if err := k8s_client.RegisterCOSIIndexes(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		t.Fatalf("RegisterCOSIIndexes: %v", err)
+	}
+	k8s := k8s_client.NewK8sClient(mgr.GetClient(), zap.NewNop())
+	if err := SetupCredentialsFlattenerController(mgr, k8s, zap.NewNop()); err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
 }
 
 func TestReconcile_Create(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-create"
 	makeNS(t, c, ns)
 
@@ -216,7 +223,7 @@ func TestReconcile_Create(t *testing.T) {
 
 func TestReconcile_WaitForSecret(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-wait"
 	makeNS(t, c, ns)
 
@@ -244,7 +251,7 @@ func TestReconcile_WaitForSecret(t *testing.T) {
 
 func TestReconcile_Idempotent(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-idem"
 	makeNS(t, c, ns)
 
@@ -262,7 +269,7 @@ func TestReconcile_Idempotent(t *testing.T) {
 
 func TestReconcile_MalformedEndpoint(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-malformed-ep"
 	makeNS(t, c, ns)
 
@@ -286,7 +293,7 @@ func TestReconcile_MalformedEndpoint(t *testing.T) {
 
 func TestReconcile_Rotate(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-rotate"
 	makeNS(t, c, ns)
 
@@ -315,7 +322,7 @@ func TestReconcile_Rotate(t *testing.T) {
 
 func TestReconcile_AnnotationRemoved(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-ann-off"
 	makeNS(t, c, ns)
 
@@ -346,7 +353,7 @@ func TestReconcile_AnnotationRemoved(t *testing.T) {
 
 func TestReconcile_Unannotated(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-unann"
 	makeNS(t, c, ns)
 
@@ -361,7 +368,7 @@ func TestReconcile_Unannotated(t *testing.T) {
 
 func TestReconcile_AnnotationAddedLater(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-ann-later"
 	makeNS(t, c, ns)
 
@@ -381,7 +388,7 @@ func TestReconcile_AnnotationAddedLater(t *testing.T) {
 
 func TestReconcile_BadJSONNoPrior(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-bad"
 	makeNS(t, c, ns)
 
@@ -399,7 +406,7 @@ func TestReconcile_BadJSONNoPrior(t *testing.T) {
 
 func TestReconcile_BadJSONKeepLastGood(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-keep"
 	makeNS(t, c, ns)
 
@@ -425,7 +432,7 @@ func TestReconcile_BadJSONKeepLastGood(t *testing.T) {
 
 func TestReconcile_RenameCredentialsSecretName(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-rename"
 	makeNS(t, c, ns)
 
@@ -453,7 +460,7 @@ func TestReconcile_RenameCredentialsSecretName(t *testing.T) {
 
 func TestReconcile_ForeignClash(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-clash"
 	makeNS(t, c, ns)
 
@@ -482,7 +489,7 @@ func TestReconcile_ForeignClash(t *testing.T) {
 
 func TestReconcile_AnnotationValueNotExactTrue(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-true-case"
 	makeNS(t, c, ns)
 
@@ -498,7 +505,7 @@ func TestReconcile_AnnotationValueNotExactTrue(t *testing.T) {
 
 func TestReconcile_OwnerRefPresent(t *testing.T) {
 	c := newTestClient(t)
-	r := newReconciler(c)
+	r := newReconciler(t, c)
 	ns := "ns-owner"
 	makeNS(t, c, ns)
 
@@ -555,7 +562,7 @@ func TestEnsureFlatPair_RollbackSecretOnConfigMapFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r := newReconciler(&failFlatConfigMapClient{Client: c})
+	r := newReconciler(t, &failFlatConfigMapClient{Client: c})
 	if err := r.ensureFlatPair(context.Background(), ba, "creds-flat", data); err == nil {
 		t.Fatal("expected ConfigMap create failure")
 	}

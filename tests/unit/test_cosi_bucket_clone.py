@@ -1,7 +1,9 @@
 from unittest.mock import Mock, patch
 
 import pytest
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
+from vast_csi.common.semver import SemVer
+
 
 from vast_csi.csi_types import ALREADY_EXISTS, INVALID_ARGUMENT, NOT_FOUND
 from vast_csi.exceptions import Abort, MissingParameter
@@ -24,15 +26,22 @@ def cosi_provisioner():
 
 SOURCE_BUCKET = "prod-dataset"
 CLONE_BUCKET = "my-dev-clone"
-SOURCE_PATH = "/data/prod-dataset"
+ROOT_EXPORT = "/clones"
+SOURCE_PATH = f"{ROOT_EXPORT}/{SOURCE_BUCKET}"
 TENANT_ID = 1
 
 COMMON_PARAMS = dict(
-    root_export="/clones",
+    root_export=ROOT_EXPORT,
     vip_pool_name="vippool-1",
     view_policy="s3_default_policy",
     scheme="http",
 )
+
+CLONE_PARAMS = {
+    **COMMON_PARAMS,
+    "allow_clones": "true",
+    "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
+}
 
 
 def _mock_session(*, source_view=None, dest_view=None, view_policy_tenant_id=TENANT_ID):
@@ -45,6 +54,8 @@ def _mock_session(*, source_view=None, dest_view=None, view_policy_tenant_id=TEN
         id=1, tenant_id=view_policy_tenant_id, name="s3_default_policy"
     )
     session.users.ensure = Mock()
+    # Omit-uid path compares SemVer; bare Mock breaks easypy SemVer.__lt__
+    session.versions.get_sw_version.return_value = SemVer.loads_fuzzy("5.4.0")
     session.snapshots.ensure = Mock(
         return_value=Bunch(id=99, name=f"cosi-snp-{CLONE_BUCKET}")
     )
@@ -66,12 +77,13 @@ def _mock_session(*, source_view=None, dest_view=None, view_policy_tenant_id=TEN
     return session
 
 
-def _source_view(tenant_id=TENANT_ID):
+def _source_view(tenant_id=TENANT_ID, bucket_owner=SOURCE_BUCKET):
     return Bunch(
         id=3,
         bucket=SOURCE_BUCKET,
         path=SOURCE_PATH,
         tenant_id=tenant_id,
+        bucket_owner=bucket_owner,
     )
 
 
@@ -134,22 +146,56 @@ class TestCosiBucketCloneCreate:
 
     def test_source_bucket_alone_selects_clone(self, cosi_provisioner):
         session = _mock_session(source_view=_source_view())
-        params = {**COMMON_PARAMS, "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET}
         cosi_provisioner.DriverCreateBucket(
-            vms_session=session, name=CLONE_BUCKET, parameters=params
+            vms_session=session, name=CLONE_BUCKET, parameters=CLONE_PARAMS.copy()
         )
         session.snapshots.ensure.assert_called_once()
         session.globalsnapstreams.ensure.assert_called_once()
 
+    def test_clones_disabled_by_default(self, cosi_provisioner):
+        session = _mock_session(source_view=_source_view())
+        params = {**COMMON_PARAMS, "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET}
+        with pytest.raises(Abort) as exc:
+            cosi_provisioner.DriverCreateBucket(
+                vms_session=session, name=CLONE_BUCKET, parameters=params
+            )
+        assert exc.value.code == INVALID_ARGUMENT
+        assert "allow_clones" in str(exc.value)
+        session.snapshots.ensure.assert_not_called()
+
+    def test_source_outside_root_export_rejected(self, cosi_provisioner):
+        session = _mock_session(
+            source_view=Bunch(
+                id=3,
+                bucket=SOURCE_BUCKET,
+                path="/admin/elsewhere",
+                tenant_id=TENANT_ID,
+                bucket_owner=SOURCE_BUCKET,
+            )
+        )
+        with pytest.raises(Abort) as exc:
+            cosi_provisioner.DriverCreateBucket(
+                vms_session=session, name=CLONE_BUCKET, parameters=CLONE_PARAMS.copy()
+            )
+        assert exc.value.code == INVALID_ARGUMENT
+        assert "root_export" in str(exc.value)
+        session.snapshots.ensure.assert_not_called()
+
+    def test_source_foreign_bucket_owner_rejected(self, cosi_provisioner):
+        session = _mock_session(source_view=_source_view(bucket_owner="someone-else"))
+        with pytest.raises(Abort) as exc:
+            cosi_provisioner.DriverCreateBucket(
+                vms_session=session, name=CLONE_BUCKET, parameters=CLONE_PARAMS.copy()
+            )
+        assert exc.value.code == INVALID_ARGUMENT
+        assert "bucket_owner" in str(exc.value)
+        session.snapshots.ensure.assert_not_called()
+
     def test_clone_happy_path_order_and_ownership(self, cosi_provisioner):
         session = _mock_session(source_view=_source_view())
         order = _call_order_recorder(session)
-        params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
-        }
         cosi_provisioner.DriverCreateBucket(
-            vms_session=session, name=CLONE_BUCKET, parameters=params
+            vms_session=session, name=CLONE_BUCKET, parameters=CLONE_PARAMS.copy()
         )
         assert order == [
             "snapshots.ensure",
@@ -172,8 +218,7 @@ class TestCosiBucketCloneCreate:
     def test_clone_driver_params_not_passed_to_s3view(self, cosi_provisioner):
         session = _mock_session(source_view=_source_view())
         params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
+            **CLONE_PARAMS,
             "cosi.vastdata.com/blockingClones": "true",
             "cosi.vastdata.com/bucketOwnerEnforced": "true",
         }
@@ -181,6 +226,7 @@ class TestCosiBucketCloneCreate:
             vms_session=session, name=CLONE_BUCKET, parameters=params
         )
         s3_kwargs = session.views.ensure_s3view.call_args.kwargs
+        assert "allow_clones" not in s3_kwargs
         assert "cosi.vastdata.com/blockingClones" not in s3_kwargs
         assert "cosi.vastdata.com/bucketOwnerEnforced" not in s3_kwargs
         assert s3_kwargs["s3_object_ownership_rule"] == "BucketOwnerEnforced"
@@ -188,8 +234,7 @@ class TestCosiBucketCloneCreate:
     def test_blocking_clones_waits_on_gss(self, cosi_provisioner):
         session = _mock_session(source_view=_source_view())
         params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
+            **CLONE_PARAMS,
             "cosi.vastdata.com/blockingClones": "true",
         }
         cosi_provisioner.DriverCreateBucket(
@@ -202,8 +247,7 @@ class TestCosiBucketCloneCreate:
     def test_bucket_owner_enforced_false(self, cosi_provisioner):
         session = _mock_session(source_view=_source_view())
         params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
+            **CLONE_PARAMS,
             "cosi.vastdata.com/bucketOwnerEnforced": "false",
         }
         cosi_provisioner.DriverCreateBucket(
@@ -217,7 +261,7 @@ class TestCosiBucketCloneCreate:
     def test_unknown_source_bucket(self, cosi_provisioner):
         session = _mock_session(source_view=None)
         params = {
-            **COMMON_PARAMS,
+            **CLONE_PARAMS,
             "cosi.vastdata.com/sourceBucket": "missing-bucket",
         }
         with pytest.raises(Abort) as exc:
@@ -232,13 +276,9 @@ class TestCosiBucketCloneCreate:
             source_view=_source_view(tenant_id=2),
             view_policy_tenant_id=1,
         )
-        params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
-        }
         with pytest.raises(Abort) as exc:
             cosi_provisioner.DriverCreateBucket(
-                vms_session=session, name=CLONE_BUCKET, parameters=params
+                vms_session=session, name=CLONE_BUCKET, parameters=CLONE_PARAMS.copy()
             )
         assert exc.value.code == INVALID_ARGUMENT
         session.users.delete.assert_not_called()
@@ -247,10 +287,7 @@ class TestCosiBucketCloneCreate:
     def test_clone_retry_after_view_create_failure(self, cosi_provisioner):
         """Snap + GSS created on first attempt; retry must succeed without new names."""
         session = _mock_session(source_view=_source_view())
-        params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
-        }
+        params = CLONE_PARAMS.copy()
         session.views.ensure_s3view.side_effect = [
             RuntimeError("transient VMS error"),
             Bunch(tenant_id=TENANT_ID, id=7, path=f"/clones/{CLONE_BUCKET}"),
@@ -296,13 +333,9 @@ class TestCosiBucketCloneCreate:
     def test_clone_failure_deletes_orphan_user(self, cosi_provisioner):
         session = _mock_session(source_view=_source_view())
         session.views.ensure_s3view.side_effect = RuntimeError("transient VMS error")
-        params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
-        }
         with pytest.raises(RuntimeError, match="transient VMS error"):
             cosi_provisioner.DriverCreateBucket(
-                vms_session=session, name=CLONE_BUCKET, parameters=params
+                vms_session=session, name=CLONE_BUCKET, parameters=CLONE_PARAMS.copy()
             )
         session.users.delete.assert_called_once_with(name=CLONE_BUCKET, tenant_id=TENANT_ID)
 
@@ -311,13 +344,9 @@ class TestCosiBucketCloneCreate:
         session.views.ensure_s3view.return_value = Bunch(
             tenant_id=TENANT_ID, id=7, path="/wrong/path"
         )
-        params = {
-            **COMMON_PARAMS,
-            "cosi.vastdata.com/sourceBucket": SOURCE_BUCKET,
-        }
         with pytest.raises(Abort) as exc:
             cosi_provisioner.DriverCreateBucket(
-                vms_session=session, name=CLONE_BUCKET, parameters=params
+                vms_session=session, name=CLONE_BUCKET, parameters=CLONE_PARAMS.copy()
             )
         assert exc.value.code == ALREADY_EXISTS
         # Abort must not delete bucket owner — existing view may already use it.

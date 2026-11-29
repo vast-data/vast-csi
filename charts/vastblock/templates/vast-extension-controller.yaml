@@ -97,6 +97,7 @@ spec:
             - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
             - --health-probe-bind-address=:8081
             - --metrics-bind-address=0
+            - --ssl-verify={{ .Values.verifySsl }}
 {{- if $rc.devLogging }}
             - --dev-logging
 {{- end }}
@@ -137,6 +138,7 @@ spec:
             - name: webhook-tls
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
+{{- include "vast.common.vmsAuth.caVolumeMounts" . | indent 12 }}
           resources: {{- toYaml .Values.extensionController.resources.extensionsWebhook | nindent 12 }}
         - name: extensions-manager
           image: {{ include "vast.common.image" (dict "root" $ "image" $csi_images.vastExtensionController) }}
@@ -144,6 +146,7 @@ spec:
           args:
             - --health-probe-bind-address=:8082
             - --metrics-bind-address=0
+            - --ssl-verify={{ .Values.verifySsl }}
 {{- if $rc.devLogging }}
             - --dev-logging
 {{- end }}
@@ -175,6 +178,7 @@ spec:
             - name: extensions-grpc-tls
               mountPath: /tmp/extensions-grpc-certs
               readOnly: true
+{{- include "vast.common.vmsAuth.caVolumeMounts" . | indent 12 }}
           resources: {{- toYaml .Values.extensionController.resources.extensionsManager | nindent 12 }}
         - name: replication-vast-plugin
           image: {{ include "vast.common.image" (dict "root" $ "image" $csi_images.csiVastPlugin) }}
@@ -201,26 +205,11 @@ spec:
 {{- include "vast.common.vmsAuth.volumeMounts" . | indent 12 }}
           resources: {{- toYaml .Values.extensionController.resources.csiVastPlugin | nindent 12 }}
       dnsPolicy: {{ $rc.dnsPolicy }}
-{{- if or $rc.runOnMaster $rc.runOnControlPlane $rc.nodeSelector }}
-      nodeSelector:
-{{- if $rc.runOnMaster }}
-        node-role.kubernetes.io/master: ""
-{{- end }}
-{{- if $rc.runOnControlPlane }}
-        node-role.kubernetes.io/control-plane: ""
-{{- end }}
-{{- if $rc.nodeSelector }}
-{{- toYaml $rc.nodeSelector | nindent 8 }}
-{{- end }}
-{{- end }}
-{{- with $rc.priorityClassName }}
+{{- include "vast.common.scheduling.fromSection" $rc | nindent 6 }}
+{{ with $rc.priorityClassName }}
       priorityClassName: {{ . }}
 {{- end }}
       serviceAccountName: {{ .Release.Name }}-vast-extension-controller-sa
-{{- if $rc.tolerations }}
-      tolerations:
-{{- toYaml $rc.tolerations | indent 8 }}
-{{- end }}
       volumes:
         - name: webhook-tls
           secret:

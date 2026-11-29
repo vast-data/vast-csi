@@ -10,7 +10,7 @@ from vast_csi.exceptions import Abort, MissingParameter
 import grpc
 import vast_csi.csi_types as types
 from vast_csi.utils import wrap_ipv6
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
 
 
 class TestControllerSuite:
@@ -401,7 +401,12 @@ class TestBlockControllerCleanup:
         """Inline EV NodeUnpublish calls NFS DeleteVolume, which requires exit_stack."""
         monkeypatch.setattr(
             "vast_csi.plugins.base.CONF",
-            Bunch(cred_serialization_key=None, fallback_to_deser=False, node_id="node-1"),
+            Bunch(
+                cred_serialization_key=None,
+                fallback_to_deser=False,
+                node_id="node-1",
+                inline_ephemeral_strict_trust=True,
+            ),
         )
         node = CsiNode()
         controller = CsiController()
@@ -424,7 +429,8 @@ class TestBlockControllerCleanup:
         node._process_meta(
             meta={"is_ephemeral": True, "volume_id": "csi-ev-1"},
             volume_id="csi-ev-1",
-            vms_session=MagicMock(),
+            # No serialized session in meta → require_ev_vms_session; must be volume-scoped.
+            vms_session=Bunch(from_global_secret=False),
             exit_stack=stack,
         )
 

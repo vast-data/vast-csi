@@ -9,12 +9,13 @@ import hashlib
 import threading
 from requests.exceptions import ConnectionError
 
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
 
+from ..csi_types import INVALID_ARGUMENT
 from ..logging import logger
-from ..exceptions import ApiError, LookupFieldError
+from ..exceptions import Abort, ApiError, LookupFieldError
 from ..serialization_utils import SerializationMixin
-from .base import RESTSession, get_vms_session
+from .base import RESTSession, get_vms_session, resolve_vms_ssl_trust
 from .wait import wait_task as _wait_task
 
 # Import resources to register them
@@ -24,6 +25,26 @@ from .resources import (
     User, Volume, BlockHost, BlockHostMapping,
     ProtectionPolicy, ProtectedPath, Cluster
 )
+
+
+def validate_vms_endpoint(endpoint):
+    """Return stripped host[:port]; reject empty values, path separators, and parent refs.
+
+    Credentials ``endpoint`` must not contain ``/`` or ``\\`` (blocks schemes like
+    ``https://…``, paths, and ``../`` traversal). Not a full DNS/IP grammar check.
+    """
+    if not isinstance(endpoint, str) or not (endpoint := endpoint.strip()):
+        raise Abort(
+            INVALID_ARGUMENT,
+            "endpoint must be a non-empty host[:port] (no path separators)",
+        )
+    if any(sep in endpoint for sep in ("/", "\\")):
+        raise Abort(
+            INVALID_ARGUMENT,
+            f"invalid endpoint {endpoint!r}: must be host[:port] "
+            "(no path separators or parent references)",
+        )
+    return endpoint
 
 
 class VmsSession(RESTSession, SerializationMixin):
@@ -40,6 +61,8 @@ class VmsSession(RESTSession, SerializationMixin):
         self.endpoint = endpoint
         self.ssl_cert = ssl_cert
         self.cluster_name = cluster_name  # for serialization
+        # True when credentials came from chart-mounted /opt/vms-auth (not volume secrets).
+        self.from_global_secret = False
         self.base_url = f"https://{endpoint}/api"
 
         # Thread-safe locks for shared operations across gRPC workers
@@ -47,21 +70,9 @@ class VmsSession(RESTSession, SerializationMixin):
         self._token_refresh_cond = threading.Condition(self._token_refresh_lock)
         self._authorizing = False
 
-        # Modify the SSL verification CA bundle path established
-        # by the underlying Certifi library's defaults if ssl_verify==True.
-        certs_base_dir = "/etc/ssl/certs"
-        if ssl_cert:
-            # Store the certificate specified in StorageClass secret (unique for each StorageClass)
-            cert_path = f"{certs_base_dir}/{endpoint}-{self.__hash__()}.crt"
-            with open(cert_path, "w") as f:
-                f.write(ssl_cert)
-            logger.info(f"Generated new ssl certificate: {cert_path!r}")
-        else:
-            # Use certificate provided from global `sslCertsSecretName` secret (common for all StorageClasses)
-            # This way requests library can use mounted CA bundle or default system CA bundle under the same path.
-            cert_path = f"{certs_base_dir}/ca-certificates.crt"
-        self.ssl_verify = (False, cert_path)[config.ssl_verify]
-        self.pin_ssl_context()
+        context = resolve_vms_ssl_trust(ssl_cert, config.ssl_verify)
+        self.ssl_verify = config.ssl_verify
+        self.pin_ssl_context(context)
 
         if self.token:
             self.headers["Authorization"] = f"Api-Token {self.token}"
@@ -117,6 +128,7 @@ class VmsSession(RESTSession, SerializationMixin):
             "endpoint": self.endpoint,
             "ssl_cert": self.ssl_cert,
             "cluster_name": self.cluster_name,
+            "from_global_secret": self.from_global_secret,
         }
 
     @staticmethod
@@ -128,7 +140,13 @@ class VmsSession(RESTSession, SerializationMixin):
         Returns:
             An instance of the VmsSession class.
         """
-        return get_vms_session(**data_fields)
+        data = dict(data_fields)
+        # Legacy meta omit the flag; create() then infers from kwargs (username → not global).
+        from_global_secret = data.pop("from_global_secret", None)
+        session = get_vms_session(**data)
+        if from_global_secret is not None:
+            session.from_global_secret = bool(from_global_secret)
+        return session
 
     @classmethod
     def create(cls, config, username, password, token, tenant, endpoint, ssl_cert, cluster_name):
@@ -174,6 +192,7 @@ class VmsSession(RESTSession, SerializationMixin):
         Returns:
             An initialized session object with SSL verification status logged.
         """
+        from_global_secret = False
         if cluster_name:
             if not (cluster_auth_config := config.cluster_credentials.get(cluster_name)):
                 raise LookupFieldError(field="cluster_name", tip="Make sure cluster name is present in secret.")
@@ -182,12 +201,15 @@ class VmsSession(RESTSession, SerializationMixin):
             token = cluster_auth_config.get("token")
             tenant = cluster_auth_config.get("tenant")
             endpoint = cluster_auth_config.endpoint
+            # Creds always come from chart-mounted clusters file (/opt/vms-auth/clusters).
+            from_global_secret = True
             config_source = f"multi-cluster auth configuration ({cluster_name=})"
         else:
             # The presence of the name ot token in the arguments already indicates
             # that we have a StorageClass scope secret at this point.
             # In other words, it's not a globally mounted secret. Other secret fields will be validated below.
             is_global = not (username or token)
+            from_global_secret = is_global
             config_source = "mounted credentials (global secret)" if is_global else "StorageClass secret"
             if config.vms_credentials_store.exists() and is_global:
                 username = config.vms_user
@@ -205,6 +227,7 @@ class VmsSession(RESTSession, SerializationMixin):
             raise Exception("Provide either both 'username' and 'password', or a 'token', but not both.")
         if not endpoint:
             raise LookupFieldError(field="endpoint", tip=f"Make sure endpoint is present in {config_source}.")
+        endpoint = validate_vms_endpoint(endpoint)
         session = cls(
             config=config,
             username=username,
@@ -215,77 +238,44 @@ class VmsSession(RESTSession, SerializationMixin):
             ssl_cert=ssl_cert,
             cluster_name=cluster_name,
         )
+        session.from_global_secret = from_global_secret
         ssl_verification = "enabled" if session.ssl_verify else "disabled"
         tenant_scope = f" with tenant scope {tenant=}" if tenant else ""
+        if not session.ssl_verify and session.ssl_cert:
+            logger.warning(
+                "ssl_cert is present but VMS SSL verification is disabled "
+                "(verifySsl / X_CSI_ENABLE_VMS_SSL_VERIFICATION); "
+                "certificate will be ignored"
+            )
         logger.info(f"{session} has been instantiated from {config_source}{tenant_scope}. SSL verification {ssl_verification}.")
         return session
 
-    def refresh_auth_token(self):
+    def refresh_auth_token(self, stale=""):
         """
         Refreshes the authentication token.
 
-        This method implements a thread-safe, single-authorization-at-a-time pattern
-        to prevent the "thundering herd" problem where multiple gRPC workers would all
-        attempt to refresh tokens simultaneously, causing redundant API calls.
-
-        Concurrency Strategy:
-
-        1. Authorization In Progress Flag (self._authorizing):
-           - Acts as a signal that one worker is currently refreshing the token
-           - Protected by self._token_refresh_lock for thread-safe access
-
-        2. Condition Variable (self._token_refresh_cond):
-           - Coordinates workers waiting for token refresh to complete
-           - wait() atomically: releases lock → sleeps → re-acquires lock when signaled
-           - notify_all() wakes all waiting workers when refresh completes
-
-        3. Token Clearing Strategy:
-           - Before attempting refresh, we clear the authorization header
-           - This ensures waiting workers won't use stale/invalid tokens if refresh fails
-           - If refresh succeeds, the new token is written; if it fails, header stays empty
-
-        Flow for Concurrent Calls:
-
-        Worker 1 (first to arrive):
-          → Acquires lock
-          → Sets self._authorizing = True
-          → Clears authorization header (invalidate old token)
-          → Releases lock
-          → Makes HTTP call to refresh token
-          → Sets self._authorizing = False, notify_all() to wake waiters
-
-        Workers 2-N (arrive while Worker 1 is working):
-          → Acquire lock
-          → See self._authorizing = True
-          → Call self._token_refresh_cond.wait() - releases lock and sleeps
-          → Woken by notify_all() when Worker 1 completes
-          → Re-acquire lock and check if token is now available:
-             - If token exists → return (use Worker 1's token)
-             - If token is empty → Worker 2 tries refresh (Worker 1 failed)
-
-        This design ensures:
-          - Only 1 HTTP call per refresh attempt (no thundering herd)
-          - Automatic retry on transient failures (next waiting worker tries)
-          - Thread-safe access to shared self.headers state
+        Thread-safe single-flight refresh: one HTTP call at a time. Callers pass
+        ``stale`` as the Authorization value they observed when deciding to refresh
+        (``""`` for empty-auth ensure). Under the lock, reuse only if a peer installed
+        a non-empty header different from that value. Empty after a peer failure means
+        take over and refresh — do not treat cleared header as success.
         """
+        expected = stale or ""
         with self._token_refresh_lock:
-            # Wait while another worker is authorizing
-            if self._authorizing:
+            while self._authorizing:
                 logger.info("Token refresh already in progress by another worker, waiting...")
-                while self._authorizing:
-                    self._token_refresh_cond.wait()  # Releases lock and waits, re-acquires when signaled
+                self._token_refresh_cond.wait()  # Releases lock and waits, re-acquires when signaled
 
-                # We were waiting - check if token is now available
-                if self.headers.get("authorization"):
-                    logger.info("Token refresh completed by another worker, using existing token")
-                    return
+            # Peer installed a real new token (not "" left by a failed refresh)
+            current = self.headers.get("authorization") or ""
+            if current and current != expected:
+                logger.info("Token refresh completed by another worker, using existing token")
+                return
 
-            # We're the first - set authorizing flag
             self._authorizing = True
             logger.info("Starting token refresh request to VMS")
 
-            # Clear the authorization header before attempting refresh
-            # This ensures waiting workers won't use stale token if refresh fails
+            # Clear before refresh so waiters do not reuse a stale token if we fail
             self.headers["authorization"] = ""
 
         # Now make HTTP call without holding the lock

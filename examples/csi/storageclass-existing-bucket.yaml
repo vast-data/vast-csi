@@ -1,0 +1,15 @@
+# Admin-authored StorageClass: mount an existing S3 bucket view over NFS.
+# Tenants must not set bucket_name on Pod CSI volumeAttributes — use this class
+# with a PVC or generic ephemeral volume (see pod-with-existing-bucket-volume.yaml).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: csi-vast-existing-bucket
+provisioner: csi.vastdata.com
+parameters:
+  bucket_name: my-existing-bucket
+  vip_pool_name: vippool-1
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+mountOptions:
+  - vers=4.1

@@ -14,8 +14,11 @@ secretName: ""
 # API endpoint of VAST appliance - should be provided by user if secretName is not provided in StorageClass attributes
 endpoint: ""
 
-# Set true to enable certificate validity test
-verifySsl: false
+# Verify VMS TLS certificates (driver X_CSI_ENABLE_VMS_SSL_VERIFICATION).
+# Self-signed VMS needs sslCert / sslCertsSecretName / credentials ssl_cert, or set false.
+# With verify on and no custom CA, system trust is used; untrusted VMS fails at runtime TLS (not helm install).
+# Chart CA and credentials/SC ssl_cert are ignored when verifySsl is false.
+verifySsl: true
 
 # Path (absolute or relative) to SSL certificate for verifying the VAST REST API.
 # Must be set using `set-file` option eg `--set-file sslCert=< path to sslCert.crt >`
@@ -46,7 +49,7 @@ dontUseTrashApi: false
 # and an error will be returned. This prevents the driver from getting stuck indefinitely
 # due to network issues or unresponsive NFS servers.
 mountUmountTimeout: 90
-# When true, a umount that times out is retried with lazy unmount (-l).
+# When true, a timed-out or failed umount (e.g. EBUSY) is retried with lazy unmount (-l).
 forceLazyUmountOnTimeout: true
 # Secret that encrypts EV credentials. Must contain a `key` field.
 # Empty: store credentials as plaintext JSON.
@@ -282,7 +285,7 @@ snapshotClasses: {}
 image:
   csiVastPlugin:
     repository: vastdataorg/csi
-    tag: v2.7.1  # the version of the Vast CSI driver
+    tag: v2.7.4  # the version of the Vast CSI driver
     imagePullPolicy: IfNotPresent
   csiAttacher:
     repository: registry.k8s.io/sig-storage/csi-attacher

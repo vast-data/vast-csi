@@ -6,9 +6,24 @@ written as `{{- include "..." . | indent N }}` right after a list item without l
 a blank line behind when nothing is mounted.
 */}}
 
-{{/* Secret holding the CA bundle: the built-in one when a cert is passed on the command line, the user secret otherwise. */}}
+{{/* CA secret name when verifySsl; empty when verify off (chart CA ignored). */}}
 {{- define "vast.common.vmsAuth.caBundle" -}}
+{{- if .Values.verifySsl -}}
 {{- empty .Values.sslCert | ternary .Values.sslCertsSecretName "csi-vast-ca-bundle" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Emit csi-vast-ca-bundle Secret when sslCert is set and caBundle resolves (verify on). */}}
+{{- define "vast.common.vmsAuth.caBundleSecret" -}}
+{{- $name := include "vast.common.vmsAuth.caBundle" . -}}
+{{- if and .Values.sslCert $name }}
+{{ include "vast.common.resource.sslSecret" (dict
+  "name" $name
+  "namespace" (include "vast.common.namespace" .)
+  "labels" (include "vast.common.labels" .)
+  "certificate" .Values.sslCert
+) }}
+{{- end }}
 {{- end -}}
 
 {{- define "vast.common.vmsAuth.volumes" -}}
@@ -20,9 +35,6 @@ a blank line behind when nothing is mounted.
 {{- $caBundle := include "vast.common.vmsAuth.caBundle" . -}}
 {{- if and .Values.sslCert .Values.sslCertsSecretName }}
 {{- fail (printf "Ambiguous origin of the 'sslCert'. The certificate is found in both the '%s' secret and the command line --from-file argument." .Values.sslCertsSecretName) }}
-{{- end }}
-{{- if and $caBundle (not .Values.verifySsl) }}
-{{- fail "When sslCert is provided `verifySsl` must be set to true." }}
 {{- end }}
 {{- if .Values.secretName }}
 - name: vms-auth
@@ -45,12 +57,22 @@ a blank line behind when nothing is mounted.
 {{- end -}}
 
 {{- define "vast.common.vmsAuth.volumeMountsBody" -}}
-{{- $caBundle := include "vast.common.vmsAuth.caBundle" . -}}
 {{- if .Values.secretName }}
 - name: vms-auth
   mountPath: /opt/vms-auth
   readOnly: true
 {{- end }}
+{{- include "vast.common.vmsAuth.caVolumeMountsBody" . -}}
+{{- end -}}
+
+{{/* CA bundle only — for extensions-controller containers that use SC secrets, not /opt/vms-auth. */}}
+{{- define "vast.common.vmsAuth.caVolumeMounts" -}}
+{{- $rendered := include "vast.common.vmsAuth.caVolumeMountsBody" . -}}
+{{- if $rendered }}{{ printf "\n%s" $rendered }}{{- end }}
+{{- end -}}
+
+{{- define "vast.common.vmsAuth.caVolumeMountsBody" -}}
+{{- $caBundle := include "vast.common.vmsAuth.caBundle" . -}}
 {{- if $caBundle }}
 - name: vms-ca-bundle
   mountPath: /etc/ssl/certs

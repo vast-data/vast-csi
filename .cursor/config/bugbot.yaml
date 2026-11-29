@@ -1,0 +1,28 @@
+# BugBot repo settings (read from MR base branch).
+# Docs: https://cursor.com/docs/bugbot
+version: 1
+
+triggers:
+  drafts: false
+  frequency: everyPush
+
+review:
+  effort: smart
+  smartPrompt: >
+    Use high for changes touching vast_csi/ Controller, Node, or COSI RPCs,
+    session/VMS code, volume or bucket lifecycle, mount/publish paths, or auth.
+    Use default for charts, packaging, CI, and most tests.
+    Use low only for pure docs or changelog typo edits with no code or chart
+    behavior change.
+    Also follow BUGBOT.md "Learn from human review comments": if a human
+    reviewer already filed an issue Bugbot should have caught and the rules
+    would miss it, recommend a concrete .cursor/BUGBOT.md Must-flag update
+    (do not spam style/speculative comments).
+  incremental: true
+
+prSummary:
+  mode: comment
+  riskScore: true
+
+autofix:
+  mode: disabled

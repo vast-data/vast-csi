@@ -21,7 +21,7 @@ helm install cosi-driver vast/vastcosi -f values.yaml -n vast-cosi --create-name
 
 ### install a specific version
 ```console
-helm install cosi-driver vast/vastcosi -f values.yaml -n vast-cosi --create-namespace --version 2.7.1
+helm install cosi-driver vast/vastcosi -f values.yaml -n vast-cosi --create-namespace --version 2.7.4
 ```
 
 ### Upgrade driver
@@ -39,6 +39,10 @@ helm repo update vast
 helm uninstall cosi-driver  -n vast-cosi
 ```
 
+### BucketAccess / Bucket / BucketClaim delete heal
+
+Permanent with the COSI driver (extensions-manager): if a `BucketAccess`, `Bucket`, or `BucketClaim` stays Terminating with the stock `cosi.objectstorage.k8s.io/*-protection` finalizer (sidecar sometimes skips delete reconcile under bulk teardown), it annotates `cosi.vastdata.com/delete-reconcile-poke` after a short grace window so objectstorage-sidecar re-runs delete. For stuck claim deletes whose bound `Bucket` still holds `bucket-protection`, the poke is applied to the **Bucket** (sidecar’s Bucket controller is edge-triggered on Buckets; claim-only annotate does not wake it). Poke does not remove the finalizer itself. Separately, if a live Bucket still holds `bucketaccess-bucket-protection` after all `BucketAccess`es for its claim are gone, extensions-manager strips only that orphan finalizer (never `bucket-protection`). For BucketAccess, complementary revoke-heal covers Terminating when the credentials Secret is already gone or grant never finished.
+
 ### Credentials flattener
 
 Permanent with the COSI driver: Rook-style flat env vars (`AWS_*` / `BUCKET_*`) from annotated `BucketAccess`.
@@ -53,10 +57,14 @@ Annotate access with `cosi.vastdata.com/flatten-credentials: "true"`. See `examp
 
 Permanent: the extensions-manager sidecar merges per-claim `cosi.vastdata.com/*` annotations into `Bucket.spec.parameters` before provisioning.
 
+Cloning is **opt-in per BucketClass**: set Helm `allowClones: true` (emits parameter `allow_clones=true`). Default is disabled.
+
 Annotate `BucketClaim` (not `BucketClass`):
 
-- `cosi.vastdata.com/sourceBucket: <source-s3-bucket-name>` (selects clone mode)
+- `cosi.vastdata.com/sourceBucket: <source-s3-bucket-name>` (selects clone mode; must be a driver-provisioned Bucket)
 - `cosi.vastdata.com/blockingClones: "true"` (optional; wait for GSS completion)
+
+Source ownership (namespace / `shareClonesWith`) is enforced by the bucket-params webhook; the driver only checks VMS path and `bucket_owner`. The source Bucket's `BucketClaim` must be in the same namespace as the requesting claim, or the source claim must list the requester with `cosi.vastdata.com/shareClonesWith: "ns-a,ns-b"`. The driver rejects sources whose VMS path is not the exact driver path for that bucket name under the class `root_export`.
 
 See `examples/cosi/cosi-bucket-clone.yaml`.
 
@@ -156,6 +164,19 @@ random VIP IP once at bucket create) **or** `vipPoolFQDN` (bare FQDN in the
 S3 endpoint; client DNS). COSI does not support NFS-style random FQDN prefixes
 (VAST S3 would treat the left hostname label as a virtual-hosted bucket name).
 
+`scheme` defaults to `https` (`bucketClassDefaults.scheme` and the driver).
+That value is embedded in every BucketAccess credentials Secret endpoint.
+To use cleartext S3 (lab / VIP pool without TLS), set `scheme: http` on the
+BucketClass or in `bucketClassDefaults`; the driver emits a WARNING when
+`http` is chosen.
+
+**Upgrade note:** Helm re-applies managed `bucketClasses` on upgrade. Classes
+that omitted `scheme` and relied on the old chart default (`http`) flip to
+`https`. Already-issued BucketAccess Secrets are unchanged; new claims after
+upgrade use `https://…:443`. If the VIP pool has no S3 TLS, pin
+`bucketClassDefaults.scheme: http` (or per-class `scheme: http`) in values
+before upgrading.
+
 ```yaml
 bucketClasses:
   team-a-buckets:
@@ -164,7 +185,8 @@ bucketClasses:
     secretName: team-a-vast-auth
     secretNamespace: app-team
     vipPoolFQDN: s3-team-a.example.com
-    scheme: https
+    # scheme defaults to https; omit unless you need cleartext:
+    # scheme: http
 ```
 
 The rendered BucketClass includes:

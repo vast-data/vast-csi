@@ -94,6 +94,7 @@ spec:
           imagePullPolicy: {{ $csi_images.vastExtensionController.imagePullPolicy | default "IfNotPresent" }}
           args:
             - webhook
+            - --ssl-verify={{ .Values.verifySsl }}
 {{- if not $rc.webhook.disablePvcLabelsWebhook }}
             - --enable-pvc-label-webhook
 {{- end }}
@@ -140,11 +141,13 @@ spec:
             - name: webhook-tls
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
+{{- include "vast.common.vmsAuth.caVolumeMounts" . | indent 12 }}
           resources: {{- toYaml .Values.extensionController.resources.extensionsWebhook | nindent 12 }}
         - name: extensions-manager
           image: {{ include "vast.common.image" (dict "root" $ "image" $csi_images.vastExtensionController) }}
           imagePullPolicy: {{ $csi_images.vastExtensionController.imagePullPolicy | default "IfNotPresent" }}
           args:
+            - --ssl-verify={{ .Values.verifySsl }}
             - --health-probe-bind-address=:8082
             - --metrics-bind-address=0
 {{- if $rc.devLogging }}
@@ -178,6 +181,7 @@ spec:
             - name: extensions-grpc-tls
               mountPath: /tmp/extensions-grpc-certs
               readOnly: true
+{{- include "vast.common.vmsAuth.caVolumeMounts" . | indent 12 }}
           resources: {{- toYaml .Values.extensionController.resources.extensionsManager | nindent 12 }}
         - name: replication-vast-plugin
           image: {{ include "vast.common.image" (dict "root" $ "image" $csi_images.csiVastPlugin) }}
@@ -204,26 +208,11 @@ spec:
 {{- include "vast.common.vmsAuth.volumeMounts" . | indent 12 }}
           resources: {{- toYaml .Values.extensionController.resources.csiVastPlugin | nindent 12 }}
       dnsPolicy: {{ $rc.dnsPolicy }}
-{{- if or $rc.runOnMaster $rc.runOnControlPlane $rc.nodeSelector }}
-      nodeSelector:
-{{- if $rc.runOnMaster }}
-        node-role.kubernetes.io/master: ""
-{{- end }}
-{{- if $rc.runOnControlPlane }}
-        node-role.kubernetes.io/control-plane: ""
-{{- end }}
-{{- if $rc.nodeSelector }}
-{{ toYaml $rc.nodeSelector | indent 8 }}
-{{- end }}
-{{- end }}
-{{- with $rc.priorityClassName }}
+{{- include "vast.common.scheduling.fromSection" $rc | nindent 6 }}
+{{ with $rc.priorityClassName }}
       priorityClassName: {{ . }}
 {{- end }}
       serviceAccountName: {{ .Release.Name }}-vast-extension-controller-sa
-{{- if $rc.tolerations }}
-      tolerations:
-{{ toYaml $rc.tolerations | indent 8 }}
-{{- end }}
       volumes:
         - name: webhook-tls
           secret:

@@ -17,12 +17,12 @@ import os
 from datetime import datetime
 from tempfile import mkdtemp
 from json import JSONDecodeError
-from plumbum import local, cmd
+from plumbum import local, cmd, ProcessExecutionError
 import grpc
 
-from easypy.tokens import CONTROLLER_AND_NODE, CONTROLLER, NODE
-from easypy.caching import cached_property
-from easypy.humanize import yesno_to_bool
+from vast_csi.configuration import CONTROLLER_AND_NODE, CONTROLLER, NODE
+from functools import cached_property
+from vast_csi.utils import yesno_to_bool
 
 from vast_csi.logging import logger
 from vast_csi.utils import (
@@ -34,8 +34,10 @@ from vast_csi.utils import (
     get_random_fqdn_prefix,
     wrap_ipv6,
     string_to_static_uuid,
-    path_exists,
+    probe_path,
+    PublishPathState,
     is_ver_nfs4_present,
+    run_with_timeout,
 )
 from vast_csi.filesystem_utils import (
     resource_locked,
@@ -53,6 +55,7 @@ from vast_csi.csi_types import (
     NOT_FOUND,
     ABORTED,
     UNKNOWN,
+    UNAVAILABLE,
     OUT_OF_RANGE,
 )
 from vast_csi.builders import (
@@ -120,6 +123,17 @@ def umount(path, ignore_not_mounted=False, lazy=False, metrics_registry=None):
         metrics_operation="nfs",
         timeout=CONF.mount_umount_timeout,
     )
+
+
+def _call_bounded(func, what, timeout):
+    """Run a path syscall that can block in the kernel on a hard NFS mount.
+
+    Callers pass ``CONF.mount_umount_timeout`` (same knob as probe_path / mount).
+    """
+    try:
+        return run_with_timeout(func, timeout)
+    except TimeoutError:
+        raise Abort(UNAVAILABLE, f"{what} timed out after {timeout}s")
 
 
 def _validate_capabilities(capabilities):
@@ -193,16 +207,9 @@ class CsiController(ControllerBase, Instrumented):
         parameters=None,
         volume_content_source=None,
         ephemeral_volume_name=None,
-        is_ephemeral=False,
     ):
         volume_capabilities = _validate_capabilities(volume_capabilities)
         parameters = parameters or dict()
-
-        if parameters.get("bucket_name") and not is_ephemeral:
-            raise Abort(
-                INVALID_ARGUMENT,
-                "bucket_name volumes are only supported for inline ephemeral volumes",
-            )
 
         # Take appropriate builder for volume, snapshot or test builder
         if CONF.mock_vast:
@@ -310,16 +317,24 @@ class CsiController(ControllerBase, Instrumented):
 
         try:
             mount(mount_spec, tmpdir, flags=",".join(delete_mount_flags))
-            assert not tmpdir['.csi-unmounted'].exists()
             mounted = True
+            # Sentinel lives on the local dir under the mount. MISSING means the
+            # NFS root answered and hid it. A failed stat is a dead mount, not "hidden".
+            sentinel = probe_path(tmpdir['.csi-unmounted'], timeout=CONF.mount_umount_timeout)
+            if sentinel in (PublishPathState.CORRUPTED, PublishPathState.TIMED_OUT, PublishPathState.ERROR):
+                raise Abort(UNAVAILABLE, f"deletion mount {tmpdir} is {sentinel.value}")
+            assert sentinel is PublishPathState.MISSING
 
             volume_path = tmpdir[volume_id]
-            if volume_path.exists():
+            state = probe_path(volume_path, timeout=CONF.mount_umount_timeout)
+            if state is PublishPathState.PRESENT:
                 logger.info(f"deleting {volume_path}")
                 cmd.rm["-rf", str(volume_path)].run()
                 logger.info(f"done deleting {volume_path}")
-            else:
+            elif state is PublishPathState.MISSING:
                 logger.info(f"already deleted {volume_path}")
+            else:
+                raise Abort(UNAVAILABLE, f"{volume_path} is {state.value}")
         except FileNotFoundError as exc:
             if 'No such file or directory' in str(exc):
                 logger.warning(
@@ -336,7 +351,12 @@ class CsiController(ControllerBase, Instrumented):
                 raise
         except OSError as exc:
             if 'not empty' in str(exc):
-                for i, item in enumerate(tmpdir[volume_id].list()):
+                entries = _call_bounded(
+                    lambda: list(tmpdir[volume_id].list()),
+                    f"listing {tmpdir[volume_id]}",
+                    timeout=CONF.mount_umount_timeout,
+                )
+                for i, item in enumerate(entries):
                     if i > 9:
                         logger.debug(" ...")
                         break
@@ -345,8 +365,16 @@ class CsiController(ControllerBase, Instrumented):
         finally:
             if mounted:
                 umount(tmpdir, ignore_not_mounted=True)
-            os.remove(tmpdir['.csi-unmounted'])  # will fail if still mounted somehow
-            os.rmdir(tmpdir)  # will fail if not empty directory
+            _call_bounded(
+                lambda: os.remove(tmpdir['.csi-unmounted']),
+                f"removing sentinel on {tmpdir}",
+                timeout=CONF.mount_umount_timeout,
+            )
+            _call_bounded(
+                lambda: os.rmdir(tmpdir),
+                f"rmdir {tmpdir}",
+                timeout=CONF.mount_umount_timeout,
+            )
 
     def DeleteVolume(self, vms_session, volume_id, exit_stack):
         volume_id = normalize_volume_id(volume_id)
@@ -440,7 +468,10 @@ class CsiController(ControllerBase, Instrumented):
                 prefix = get_random_fqdn_prefix()
                 nfs_server_ip = f"{prefix}.{nfs_server_ip}"
         elif vip_pool_name or CONF.mock_vast:
-            nfs_server_ip = vms_session.vippools.get_vip(vip_pool_name=vip_pool_name)
+            nfs_server_ip = vms_session.vippools.get_vip(
+                vip_pool_name=vip_pool_name,
+                tenant_id=volume_context.get("tenant_id"),
+            )
         else:
             nfs_server_ip = CONF.use_local_ip_for_mount
             assert nfs_server_ip, f"{nfs_server_ip=}"
@@ -627,12 +658,6 @@ class CsiNode(NodeBase, Instrumented):
                     FAILED_PRECONDITION,
                     "Ephemeral volumes are disabled when provisioningMode is static",
                 )
-            if not vms_session:
-                raise Abort(
-                    FAILED_PRECONDITION,
-                    "Ephemeral Volume provisioning requires "
-                    "configuring a global VMS credentials secret or nodePublishSecretRef secret reference."
-                )
             eph_volume_name_fmt = volume_context.get("eph_volume_name_fmt", CONF.name_fmt)
             pod_uid = volume_context["csi.storage.k8s.io/pod.uid"]
             pod_name = volume_context["csi.storage.k8s.io/pod.name"]
@@ -670,12 +695,18 @@ class CsiNode(NodeBase, Instrumented):
             export_path = publish_context["export_path"]
         mount_spec = f"{nfs_server_ip}:{export_path}"
 
-        _validate_capabilities(volume_capability)
+        volume_capabilities = _validate_capabilities(volume_capability)
+        # ROX/SNRO → mount ro even when pod omits volumeMount.readOnly (kubelet readonly=false).
+        needs_ro = readonly or volume_capabilities.ro_mode
         target_path = local.path(target_path)
 
-        if not target_path.is_dir():
-            pass
-        elif found_mount := get_volume_mount(target_path):
+
+        try:
+            found_mount = get_volume_mount(target_path, timeout=CONF.mount_umount_timeout)
+        except TimeoutError as exc:
+            raise Abort(UNAVAILABLE, f"could not read mount table for {target_path}: {exc}")
+
+        if found_mount:
             opts = set(found_mount.opts.split(","))
             is_readonly = "ro" in opts
             if found_mount.device != mount_spec:
@@ -693,7 +724,7 @@ class CsiNode(NodeBase, Instrumented):
                         ALREADY_EXISTS,
                         f"Volume already mounted from {found_mount.device} instead of {mount_spec}",
                     )
-            elif is_readonly != readonly:
+            elif is_readonly != needs_ro:
                 raise Abort(
                     ALREADY_EXISTS,
                     f"Volume already mounted as {'readonly' if is_readonly else 'readwrite'}",
@@ -707,6 +738,8 @@ class CsiNode(NodeBase, Instrumented):
         meta_extra = {}
         if mtls_manager.requires_mtls():
             meta_extra["has_mtls"] = True
+        # Legacy: pre-ban inline EV could set bucket_name; kept so unpublish skips
+        # DeleteVolume for those metas. New inline EV rejects bucket_name in ev_trust.
         if bucket_name := volume_context.get("bucket_name"):
             meta_extra["bucket_name"] = bucket_name
         self._store_meta_file(
@@ -718,7 +751,7 @@ class CsiNode(NodeBase, Instrumented):
         )
         logger.info(f"created: {target_path}")
 
-        flags = ["ro"] if readonly else []
+        flags = ["ro"] if needs_ro else []
         if volume_capability.mount.mount_flags:
             flags += volume_capability.mount.mount_flags
         else:
@@ -772,48 +805,87 @@ class CsiNode(NodeBase, Instrumented):
         exit_stack.enter_context(resource_locked(volume_id, abort_on_error=True))
         target_path = local.path(target_path)
 
-        if not path_exists(target_path, timeout=CONF.mount_umount_timeout):
-            logger.info(f"{target_path} does not exist - no need to remove")
-        else:
-            # make sure we're really unmounted before we delete anything
-            for i in range(CONF.unmount_attempts):
-                mount_info = get_volume_mount(target_path, timeout=CONF.mount_umount_timeout)
-                if not mount_info:
-                    logger.info(f"{target_path} is not mounted")
-                    break
-                try:
-                    umount(
-                        target_path,
-                        ignore_not_mounted=False,
-                        metrics_registry=metrics_registry,
-                    )
-                except UmountTimedOut as exc:
-                    if not CONF.force_lazy_umount_on_timeout:
+        # Mount table first (like block NodeUnpublish). Do not gate on path
+        # stat — soft EIO and hard hang look "gone" / never return.
+        for i in range(CONF.unmount_attempts):
+            try:
+                mounted = get_volume_mount(target_path, timeout=CONF.mount_umount_timeout) is not None
+            except TimeoutError:
+                logger.warning(
+                    f"get_volume_mount timed out for {target_path}; attempting umount anyway"
+                )
+                mounted = True
+            if not mounted:
+                logger.info(f"{target_path} is not mounted")
+                break
+            try:
+                umount(
+                    target_path,
+                    ignore_not_mounted=False,
+                    metrics_registry=metrics_registry,
+                )
+            except (UmountTimedOut, ProcessExecutionError) as exc:
+                # forceLazyUmountOnTimeout also covers non-timeout umount
+                # failures (e.g. EBUSY). "not mounted" already handled inside umount().
+                if not CONF.force_lazy_umount_on_timeout:
+                    if isinstance(exc, UmountTimedOut):
                         raise Abort(UNKNOWN, str(exc))
-                    logger.warning(f"umount timed out for {target_path}, retrying with lazy unmount (-l).")
-                    umount(target_path, lazy=True, ignore_not_mounted=False, metrics_registry=metrics_registry)
-            else:
-                raise Abort(
-                    UNKNOWN,
-                    f"Stuck in unmount loop of {target_path} too many times ({CONF.unmount_attempts})",
+                    raise
+                logger.warning(
+                    f"umount failed for {target_path} ({exc}), retrying with lazy unmount (-l)."
                 )
-            has_mtls = False
-            meta_file = target_path[META_FILE_NAME]
-            if meta_file.exists():
-                meta = self._read_and_process_meta_file(
-                    meta_file=meta_file,
-                    volume_id=volume_id,
-                    vms_session=vms_session,
-                    exit_stack=exit_stack,
-                )
-                has_mtls = meta.get("has_mtls", False)
-                os.remove(meta_file)
-            umount_tmpfs(target_path, timeout=CONF.mount_umount_timeout)
-            if has_mtls:
-                MtlsManager.delete_credentials(volume_id)
-            logger.info(f"Deleting {target_path}")
-            os.rmdir(target_path)  # don't use plumbum's .delete to avoid the dangerous rmtree
-            logger.info(f"{target_path} removed successfully")
+                umount(target_path, lazy=True, ignore_not_mounted=False, metrics_registry=metrics_registry)
+        else:
+            raise Abort(
+                UNKNOWN,
+                f"Stuck in unmount loop of {target_path} too many times ({CONF.unmount_attempts})",
+            )
+
+        state = probe_path(target_path, timeout=CONF.mount_umount_timeout)
+        if state in (PublishPathState.CORRUPTED, PublishPathState.TIMED_OUT):
+            logger.warning(
+                f"{target_path} is {state.value}; lazy-unmounting without further stats"
+            )
+            umount(
+                target_path,
+                lazy=True,
+                ignore_not_mounted=True,
+                metrics_registry=metrics_registry,
+            )
+            state = probe_path(target_path, timeout=CONF.mount_umount_timeout)
+
+        if state is PublishPathState.MISSING:
+            logger.info(f"{target_path} does not exist - no need to remove")
+            return types.NodeUnpublishResp()
+
+        if state is not PublishPathState.PRESENT:
+            logger.warning(
+                f"{target_path} still {state.value} after unmount; "
+                "skipping meta removal and rmdir"
+            )
+            try:
+                umount_tmpfs(target_path, timeout=CONF.mount_umount_timeout)
+            except (UmountTimedOut, ProcessExecutionError) as exc:
+                logger.warning(f"tmpfs umount skipped for {target_path}: {exc}")
+            return types.NodeUnpublishResp()
+
+        has_mtls = False
+        meta_file = target_path[META_FILE_NAME]
+        if meta_file.exists():
+            meta = self._read_and_process_meta_file(
+                meta_file=meta_file,
+                volume_id=volume_id,
+                vms_session=vms_session,
+                exit_stack=exit_stack,
+            )
+            has_mtls = meta.get("has_mtls", False)
+            os.remove(meta_file)
+        umount_tmpfs(target_path, timeout=CONF.mount_umount_timeout)
+        if has_mtls:
+            MtlsManager.delete_credentials(volume_id)
+        logger.info(f"Deleting {target_path}")
+        os.rmdir(target_path)  # don't use plumbum's .delete to avoid the dangerous rmtree
+        logger.info(f"{target_path} removed successfully")
         return types.NodeUnpublishResp()
 
     def NodeExpandVolume(
@@ -824,18 +896,37 @@ class CsiNode(NodeBase, Instrumented):
             staging_target_path=None,
             volume_capability=None,
     ):
-        """No-op for NFS volumes."""
-        if not os.path.ismount(volume_path):
+        """No-op for NFS volumes. Do not stat the path: ismount blocks on a dead hard mount."""
+        try:
+            mounted = get_volume_mount(volume_path, timeout=CONF.mount_umount_timeout) is not None
+        except TimeoutError as exc:
+            raise Abort(UNAVAILABLE, str(exc))
+        if not mounted:
             raise Abort(NOT_FOUND, f"{volume_path} is not a mountpoint")
-        
+
         requested_capacity = capacity_range.required_bytes if capacity_range else 0
         return types.NodeExpandResp(capacity_bytes=requested_capacity)
 
     def NodeGetVolumeStats(self, volume_id, volume_path):
-        if not os.path.ismount(volume_path):
+        timeout = CONF.mount_umount_timeout
+        state = probe_path(volume_path, timeout=timeout)
+        if state is PublishPathState.MISSING:
+            raise Abort(NOT_FOUND, f"{volume_path} does not exist")
+        if state is not PublishPathState.PRESENT:
+            raise Abort(UNAVAILABLE, f"{volume_path} is {state.value}; NFS server not responding")
+        try:
+            mounted = get_volume_mount(volume_path, timeout=timeout) is not None
+        except TimeoutError as exc:
+            raise Abort(UNAVAILABLE, str(exc))
+        if not mounted:
             raise Abort(NOT_FOUND, f"{volume_path} is not a mountpoint")
+
         # See http://man7.org/linux/man-pages/man2/statfs.2.html for details.
-        return self._get_fs_stats(volume_path)
+        return _call_bounded(
+            lambda: self._get_fs_stats(volume_path),
+            f"statvfs on {volume_path}",
+            timeout=timeout,
+        )
 
 
 def serve(server: grpc.Server, conf: Config):

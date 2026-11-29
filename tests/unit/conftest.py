@@ -36,7 +36,12 @@ for cls in (CsiController, CsiNode, CosiProvisioner, BlockController, BlockNode)
 
 # Load configuration
 CONF = Config()
-for pkg_name in ("vast_csi.plugins.nfs", "vast_csi.plugins.cosi",  "vast_csi.plugins.block"):
+for pkg_name in (
+    "vast_csi.plugins.base",
+    "vast_csi.plugins.nfs",
+    "vast_csi.plugins.cosi",
+    "vast_csi.plugins.block",
+):
     if module := sys.modules.get(pkg_name):
         module.CONF = CONF
 
@@ -83,6 +88,14 @@ def clear_lru_cache():
     yield
     # Optionally clear after test as well
     _cache_region.backend._cache.clear()
+
+
+@pytest.fixture(autouse=True)
+def mock_clear_cosi_bucket_finalizer():
+    """DriverDeleteBucket calls extensions after backend cleanup; unit tests
+    must not open a real VastExtensions channel."""
+    with patch("vast_csi.plugins.cosi.clear_cosi_bucket_finalizer") as mock_clear:
+        yield mock_clear
 
 
 @pytest.fixture

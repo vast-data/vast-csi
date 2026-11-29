@@ -5,9 +5,11 @@ This module contains the core RESTSession implementation, decorators,
 and helper functions for session management.
 """
 
+import os
 import re
 import json
 import inspect
+import logging
 import ssl
 import requests
 from types import FunctionType
@@ -16,16 +18,20 @@ from pprint import pformat
 from requests import cookies
 from requests.adapters import HTTPAdapter
 from requests.utils import default_user_agent
+import tenacity
 
-from easypy.bunch import Bunch
-from easypy.semver import SemVer
-from easypy.caching import locking_cache
-from easypy.resilience import retrying
+from vast_csi.common.bunch import Bunch
+from vast_csi.common.semver import SemVer
+from vast_csi.common.caching import locking_cache
+from vast_csi.common.resilience import Retry
 
 from ..logging import logger
 from ..configuration import Config
 from ..exceptions import ApiError, OperationNotSupported, LookupFieldError
 from ..serialization_utils import SerializationMixin
+
+# Chart CA Secret mounts here as ca-certificates.crt (read-only /etc/ssl/certs).
+_MOUNTED_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 
 
 class ApiVersion:
@@ -208,21 +214,45 @@ class PinnedSSLContextAdapter(HTTPAdapter):
         conn.ca_cert_dir = None
 
 
-def build_ssl_context(ca_bundle_path):
-    """One SSLContext carrying the whole verification policy.
-
-    `ca_bundle_path` is a CA bundle path to verify against, or False to disable
-    verification entirely.
-    """
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    if ca_bundle_path:
-        context.load_verify_locations(cafile=ca_bundle_path)
-        context.verify_mode = ssl.CERT_REQUIRED
-        context.check_hostname = True
-    else:
+def build_ssl_context(*, disabled=False, cafile=None, cadata=None):
+    """Build one SSLContext. At most one of disabled/cafile/cadata; none → system trust."""
+    if disabled:
+        if cafile is not None or cadata is not None:
+            raise ValueError("disabled cannot combine with cafile/cadata")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
+        return context
+    if cafile is not None and cadata is not None:
+        raise ValueError("cafile and cadata are mutually exclusive")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if cadata is not None:
+        context.load_verify_locations(cadata=cadata)
+    elif cafile is not None:
+        context.load_verify_locations(cafile=cafile)
+    else:
+        context.load_default_certs()
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.check_hostname = True
     return context
+
+
+def resolve_vms_ssl_trust(ssl_cert, ssl_verify_enabled):
+    """Return an SSLContext for VMS HTTPS without writing CA material to disk.
+
+    ``ssl_verify_enabled`` is the master switch. When off, return a disabled
+    context (any ``ssl_cert`` is ignored — caller may warn). When on, prefer
+    StorageClass ``ssl_cert`` as cadata, else the mounted chart CA if present,
+    else the OS default trust store. The pin owns trust; requests ``verify=``
+    is a bool from config, not this context's paths.
+    """
+    if not ssl_verify_enabled:
+        return build_ssl_context(disabled=True)
+    if ssl_cert:
+        return build_ssl_context(cadata=ssl_cert)
+    if os.path.isfile(_MOUNTED_CA_BUNDLE) and os.access(_MOUNTED_CA_BUNDLE, os.R_OK):
+        return build_ssl_context(cafile=_MOUNTED_CA_BUNDLE)
+    return build_ssl_context()
 
 
 class NoCookiesJar(cookies.RequestsCookieJar):
@@ -255,14 +285,22 @@ class RESTSession(requests.Session):
         self.headers["User-Agent"] = f"VastCSI/{config.plugin_version}.{config.ci_pipe}.{config.git_commit[:10]} ({config._mode.capitalize()}) {default_user_agent()}"
         self.headers['authorization'] = ""  # will be set on first request
 
-    def pin_ssl_context(self):
-        """Serve every HTTPS connection from one SSLContext built from ssl_verify."""
-        self.mount("https://", PinnedSSLContextAdapter(build_ssl_context(self.ssl_verify)))
+    def pin_ssl_context(self, context):
+        """Serve every HTTPS connection from the given SSLContext."""
+        self.mount("https://", PinnedSSLContextAdapter(context))
 
-    @retrying.debug(times=3, acceptable=retrying.Retry)
+    @tenacity.retry(
+        retry=tenacity.retry_if_exception_type(Retry),
+        stop=tenacity.stop_after_attempt(4),
+        wait=tenacity.wait_fixed(1),
+        before_sleep=tenacity.before_sleep_log(logger, logging.WARNING),
+        reraise=True,
+    )
     def request(self, verb, api_method, *args, params=None, log_result=True, api_ver=None, **kwargs):
-        if not self.headers.get("authorization"):
-            self.refresh_auth_token()
+        auth = self.headers.get("authorization") or ""
+        if not auth:
+            # Ensure auth: reuse if a peer filled the header after our empty check
+            self.refresh_auth_token(stale=auth)
 
         verb = verb.upper()
         api_method = api_method.strip("/")
@@ -276,42 +314,44 @@ class RESTSession(requests.Session):
         url.extend(args)
         url += [""]  # ensures a '/' at the end
         url = "/".join(str(p) for p in url)
-        logger.info(f">>> [{verb}] {url}")
-
         if "data" in kwargs:
             kwargs["data"] = json.dumps(kwargs["data"])
 
+        request_lines = [f">>> [{verb}] {url}"]
         if params or kwargs:
             if log_result:
-                for line in pformat(dict(kwargs, params=params)).splitlines():
-                    logger.info(f"    {line}")
+                request_lines.extend(pformat(dict(kwargs, params=params)).splitlines())
             else:
-                logger.info("*** request payload is hidden ***")
+                request_lines.append("*** request payload is hidden ***")
+        logger.info("\n    ".join(request_lines))
 
         kwargs.setdefault("timeout", self.config.timeout)
 
+        # Snapshot before send: on 403, compare against what *this* call used — not a
+        # peer-updated header (reading after 403 would set stale==current and re-refresh).
+        auth_sent = self.headers.get("authorization") or ""
         ret = super().request(
             verb, url, verify=self.ssl_verify, params=params, **kwargs
         )
         if not self.token and ret.status_code == 403:
-            self.refresh_auth_token()
-            raise retrying.Retry("refresh token")
+            self.refresh_auth_token(stale=auth_sent)
+            raise Retry("refresh token")
 
         if ret.status_code in (400, 503):
             raise ApiError(response=ret)
         ret.raise_for_status()
 
-        logger.info(f"<<< [{verb}] {url}")
+        response_lines = [f"<<< [{verb}] {url}"]
         if ret.content:
             ret = Bunch.from_dict(ret.json())
             if log_result:
-                for line in pformat(ret).splitlines():
-                    logger.info(f"    {line}")
+                response_lines.extend(pformat(ret).splitlines())
             else:
                 size = len(ret) if isinstance(ret, (dict, tuple, list, str)) else '-'
-                logger.info(f"{type(ret)[{size}]}")
+                response_lines.append(f"{type(ret).__name__}[{size}]")
         else:
             ret = None
+        logger.info("\n    ".join(response_lines))
         logger.info(f"--- [{verb}] {url}: Done")
         
         # Opportunistically send usage stats after successful requests

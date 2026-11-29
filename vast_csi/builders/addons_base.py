@@ -1,6 +1,6 @@
 import os
 from abc import ABC
-from easypy.humanize import yesno_to_bool
+from vast_csi.utils import yesno_to_bool
 
 from vast_csi.exceptions import MissingParameter
 

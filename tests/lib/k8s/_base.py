@@ -9,35 +9,21 @@ from __future__ import annotations
 import re
 import time
 import yaml
+from functools import cached_property, wraps
 from threading import RLock
 from typing import List, Optional, Union
 
-from easypy.bunch import Bunch, unbunchify
-try:
-    from easypy.caching import cached_property
-except ImportError:
-    from functools import cached_property
-from easypy.collections import listify, ListCollection, iterable
-from easypy.exceptions import TException
-try:
-    from easypy.sync import with_my_lock
-except ImportError:
-    from functools import wraps
-
-    def with_my_lock(func):
-        @wraps(func)
-        def inner(self, *args, **kwargs):
-            with self._lock:
-                return func(self, *args, **kwargs)
-        return inner
-from easypy.timing import PredicateNotSatisfied, wait
-from easypy.units import MINUTE
+from vast_csi.common.bunch import Bunch, unbunchify
+from vast_csi.common.iterables import listify, iterable
+from vast_csi.common.exceptions import PredicateNotSatisfied, VastCsiException
+from vast_csi.common.timing import wait
+from vast_csi.common.units import MINUTE
 from plumbum import FG, local
 from plumbum.commands.processes import ProcessExecutionError
 
 from lib.k8s.ops_recording import CreationRecorder
 from lib.constants import CSI_NAMESPACE
-from lib.logging import logger
+from vast_csi.logging import logger
 
 
 class _ManifestDumper(yaml.SafeDumper):
@@ -53,7 +39,15 @@ def _represent_str(dumper, data):
 _ManifestDumper.add_representer(str, _represent_str)
 
 
-class WaitResourceFailed(TException, PredicateNotSatisfied):
+def with_my_lock(func):
+    @wraps(func)
+    def inner(self, *args, **kwargs):
+        with self._lock:
+            return func(self, *args, **kwargs)
+    return inner
+
+
+class WaitResourceFailed(PredicateNotSatisfied):
     template = (
         "{num_failed}/{num_total} {resource}(s) failed to satisfy {condition} "
         "({target}); found: {found}"
@@ -136,7 +130,7 @@ class KubernetesResource:
                 return []
             raise
         if many:
-            res = ListCollection(res["items"])
+            res = res["items"]
         return res
 
     def ensure(self, *args, **kwargs):
@@ -156,9 +150,9 @@ class KubernetesResource:
     def patch(self, name: str, patch: dict, namespace: str = "default"):
         res = self.get(name, namespace)
         if not res:
-            raise TException(f"Resource {self.resource_type}/{name} not found in namespace {namespace}")
+            raise VastCsiException(f"Resource {self.resource_type}/{name} not found in namespace {namespace}")
         if iterable(res):
-            raise TException(f"Multiple resources found for {self.resource_type}/{name} in namespace {namespace}")
+            raise VastCsiException(f"Multiple resources found for {self.resource_type}/{name} in namespace {namespace}")
 
         def _deep_patch(d, u):
             for k, v in u.items():

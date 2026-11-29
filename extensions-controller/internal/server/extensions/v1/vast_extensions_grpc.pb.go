@@ -24,10 +24,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	VastExtensions_GetReplicationTenant_FullMethodName  = "/vastextensions.v1.VastExtensions/GetReplicationTenant"
-	VastExtensions_GetReplicationInfo_FullMethodName    = "/vastextensions.v1.VastExtensions/GetReplicationInfo"
-	VastExtensions_ResolveSecret_FullMethodName         = "/vastextensions.v1.VastExtensions/ResolveSecret"
-	VastExtensions_ResolveCOSIBucketAuth_FullMethodName = "/vastextensions.v1.VastExtensions/ResolveCOSIBucketAuth"
+	VastExtensions_GetReplicationTenant_FullMethodName     = "/vastextensions.v1.VastExtensions/GetReplicationTenant"
+	VastExtensions_GetReplicationInfo_FullMethodName       = "/vastextensions.v1.VastExtensions/GetReplicationInfo"
+	VastExtensions_ResolveSecret_FullMethodName            = "/vastextensions.v1.VastExtensions/ResolveSecret"
+	VastExtensions_ResolveCOSIBucketAuth_FullMethodName    = "/vastextensions.v1.VastExtensions/ResolveCOSIBucketAuth"
+	VastExtensions_ClearCOSIBucketFinalizer_FullMethodName = "/vastextensions.v1.VastExtensions/ClearCOSIBucketFinalizer"
 )
 
 // VastExtensionsClient is the client API for VastExtensions service.
@@ -49,7 +50,14 @@ type VastExtensionsClient interface {
 	ResolveSecret(ctx context.Context, in *ResolveSecretRequest, opts ...grpc.CallOption) (*ResolveSecretResponse, error)
 	// ResolveCOSIBucketAuth resolves VMS credentials for a COSI bucket_id by
 	// looking up the Bucket CR and resolving vastdata.com/secret-* parameters.
+	// If those parameters are absent, returns an empty secrets map so the driver
+	// can fall back to chart-mounted /opt/vms-auth.
 	ResolveCOSIBucketAuth(ctx context.Context, in *ResolveCOSIBucketAuthRequest, opts ...grpc.CallOption) (*ResolveSecretResponse, error)
+	// ClearCOSIBucketFinalizer strips stock COSI protection finalizers from the
+	// Bucket CR after DriverDeleteBucket has cleaned the backend. Used so a
+	// conflict / missing BucketClaim in objectstorage-sidecar cannot leave the
+	// Bucket Terminating with bucket-protection stuck.
+	ClearCOSIBucketFinalizer(ctx context.Context, in *ClearCOSIBucketFinalizerRequest, opts ...grpc.CallOption) (*ClearCOSIBucketFinalizerResponse, error)
 }
 
 type vastExtensionsClient struct {
@@ -100,6 +108,16 @@ func (c *vastExtensionsClient) ResolveCOSIBucketAuth(ctx context.Context, in *Re
 	return out, nil
 }
 
+func (c *vastExtensionsClient) ClearCOSIBucketFinalizer(ctx context.Context, in *ClearCOSIBucketFinalizerRequest, opts ...grpc.CallOption) (*ClearCOSIBucketFinalizerResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ClearCOSIBucketFinalizerResponse)
+	err := c.cc.Invoke(ctx, VastExtensions_ClearCOSIBucketFinalizer_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // VastExtensionsServer is the server API for VastExtensions service.
 // All implementations must embed UnimplementedVastExtensionsServer
 // for forward compatibility.
@@ -119,7 +137,14 @@ type VastExtensionsServer interface {
 	ResolveSecret(context.Context, *ResolveSecretRequest) (*ResolveSecretResponse, error)
 	// ResolveCOSIBucketAuth resolves VMS credentials for a COSI bucket_id by
 	// looking up the Bucket CR and resolving vastdata.com/secret-* parameters.
+	// If those parameters are absent, returns an empty secrets map so the driver
+	// can fall back to chart-mounted /opt/vms-auth.
 	ResolveCOSIBucketAuth(context.Context, *ResolveCOSIBucketAuthRequest) (*ResolveSecretResponse, error)
+	// ClearCOSIBucketFinalizer strips stock COSI protection finalizers from the
+	// Bucket CR after DriverDeleteBucket has cleaned the backend. Used so a
+	// conflict / missing BucketClaim in objectstorage-sidecar cannot leave the
+	// Bucket Terminating with bucket-protection stuck.
+	ClearCOSIBucketFinalizer(context.Context, *ClearCOSIBucketFinalizerRequest) (*ClearCOSIBucketFinalizerResponse, error)
 	mustEmbedUnimplementedVastExtensionsServer()
 }
 
@@ -141,6 +166,9 @@ func (UnimplementedVastExtensionsServer) ResolveSecret(context.Context, *Resolve
 }
 func (UnimplementedVastExtensionsServer) ResolveCOSIBucketAuth(context.Context, *ResolveCOSIBucketAuthRequest) (*ResolveSecretResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ResolveCOSIBucketAuth not implemented")
+}
+func (UnimplementedVastExtensionsServer) ClearCOSIBucketFinalizer(context.Context, *ClearCOSIBucketFinalizerRequest) (*ClearCOSIBucketFinalizerResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ClearCOSIBucketFinalizer not implemented")
 }
 func (UnimplementedVastExtensionsServer) mustEmbedUnimplementedVastExtensionsServer() {}
 func (UnimplementedVastExtensionsServer) testEmbeddedByValue()                        {}
@@ -235,6 +263,24 @@ func _VastExtensions_ResolveCOSIBucketAuth_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
+func _VastExtensions_ClearCOSIBucketFinalizer_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ClearCOSIBucketFinalizerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(VastExtensionsServer).ClearCOSIBucketFinalizer(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: VastExtensions_ClearCOSIBucketFinalizer_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(VastExtensionsServer).ClearCOSIBucketFinalizer(ctx, req.(*ClearCOSIBucketFinalizerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // VastExtensions_ServiceDesc is the grpc.ServiceDesc for VastExtensions service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -257,6 +303,10 @@ var VastExtensions_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ResolveCOSIBucketAuth",
 			Handler:    _VastExtensions_ResolveCOSIBucketAuth_Handler,
+		},
+		{
+			MethodName: "ClearCOSIBucketFinalizer",
+			Handler:    _VastExtensions_ClearCOSIBucketFinalizer_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

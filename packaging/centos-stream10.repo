@@ -1,0 +1,13 @@
+# Shared by packaging/base.Dockerfile (ktls-builder + final). $basearch is a
+# yum/dnf variable — keep it literal in this file.
+[centos-stream]
+name=CentOS Stream 10 - BaseOS
+baseurl=https://mirror.stream.centos.org/10-stream/BaseOS/$basearch/os/
+enabled=1
+gpgcheck=0
+
+[centos-stream-appstream]
+name=CentOS Stream 10 - AppStream
+baseurl=https://mirror.stream.centos.org/10-stream/AppStream/$basearch/os/
+enabled=1
+gpgcheck=0

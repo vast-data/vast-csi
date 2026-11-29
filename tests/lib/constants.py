@@ -26,7 +26,10 @@ NFS_MOUNT_OPTIONS = ["vers=4.1"]
 NFS_STORAGE_CLASS = "vastdata-filesystem"
 BLOCK_STORAGE_CLASS = "vastdata-block"
 BLOCK_SUBSYSTEM = "myblock"
-SNAPSHOT_CLASS = "vastdata-snapshot"
+# Separate VolumeSnapshotClass names so vastcsi and vastblock Helm releases
+# do not fight over the same cluster-scoped object (meta.helm.sh/release-name).
+NFS_SNAPSHOT_CLASS = "vastdata-nfs-snapshot"
+BLOCK_SNAPSHOT_CLASS = "vastdata-block-snapshot"
 
 # Google's pull-through cache of Docker Hub. Same digests, no unauthenticated
 # pull rate limit, so a busy CI run cannot be throttled into failing.

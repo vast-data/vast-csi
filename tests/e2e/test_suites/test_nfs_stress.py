@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import pytest
-from easypy.random import random_nice_name
-from easypy.timing import timing
-from easypy.units import MINUTE
+from lib.random_names import random_nice_name
+from vast_csi.common.timing import timing
+from vast_csi.common.units import MINUTE
 
-from e2e.logging import logger
+from lib.logging import logger
 from e2e.test_suites.common import make_writer_pod, parallel, soak, wait_pods_healthy
 from lib.builders.storage import PVCBuilder
 from lib.constants import nfs_storage_class

@@ -40,7 +40,8 @@ overrides:
   csiAddonsController:
     repository: quay.io/csiaddons/k8s-controller@sha256:412ed46f1f93a49aea6a6cb9c33e3bcb131f96bfe3d015314611c27282f472aa
   vastExtensionController:
-    repository: docker.io/vastdataorg/csi@sha256:d9c81e8a69c058e822b7934afcc6c6a628ee56bd36de72a6cd32c216036eacb6
+    # Multi-arch index digest for v2.7.1-extensions (amd64+arm64). Bundle builds override via EXTENSIONS_TAG.
+    repository: docker.io/vastdataorg/csi@sha256:f33da5c3fa4967458f2b4c7fdb692f2d4943f664cf1e05c27f9752d0360d76ff
 
 # Disable if you don't have intention to use snapshots (Enabled by default)
 installSnapshotCRDS: true
@@ -58,9 +59,9 @@ maturity: "stable"
 
 # The version that this operator replaces in the upgrade graph.
 # Example: "2.6.5" will generate "replaces: vast-csi-operator.v2.6.5"
-# OperatorHub community head is currently 2.6.4 (replaces-mode requires this edge).
-replacesVersion: "2.6.4"
+# Prefer last known-good index head (2.6.8). Broken 2.7.1 is skipped via skipRange.
+replacesVersion: "2.6.8"
 
 # SemVer range of installed versions that can upgrade directly to this release.
-# Cover intermediates between OperatorHub head and this release (e.g. broken 2.6.6 / unreleased 2.6.7).
-skipRange: ">=2.6.5 <2.6.8"
+# Include broken 2.7.1 so clusters that installed it can still upgrade to 2.7.4+.
+skipRange: ">=2.6.5 <2.7.4"

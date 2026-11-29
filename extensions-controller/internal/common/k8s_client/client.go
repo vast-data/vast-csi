@@ -133,6 +133,6 @@ func (k *K8sClient) PatchWithRetry(ctx context.Context, obj client.Object, mutat
 		}
 		base := obj.DeepCopyObject().(client.Object)
 		mutateFn()
-		return k.client.Patch(ctx, obj, client.MergeFrom(base))
+		return k.client.Patch(ctx, obj, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 	})
 }

@@ -22,18 +22,19 @@ import inspect
 from contextlib import ExitStack
 
 import grpc
+import structlog
+from google.protobuf.message import Message
+
 from requests.exceptions import HTTPError
 from plumbum.commands.processes import ProcessExecutionError
 
-from easypy.misc import kwargs_resilient
-from easypy.exceptions import TException
-from easypy.collections import separate
-from easypy.bunch import Bunch
+from vast_csi.common.resilience import kwargs_resilient
+from vast_csi.common.iterables import separate
+from vast_csi.common.bunch import Bunch
 from vast_csi.proto import csi_pb2_grpc as csi_grpc
 from vast_csi.proto import addons_identity_pb2, addons_identity_pb2_grpc
 from vast_csi import csi_types as types
 from vast_csi.csi_types import (
-    FAILED_PRECONDITION,
     INTERNAL,
     INVALID_ARGUMENT,
     UNIMPLEMENTED,
@@ -42,16 +43,36 @@ from vast_csi.csi_types import (
 from vast_csi.utils import stringify_dict
 from vast_csi.filesystem_utils import umount_tmpfs
 from vast_csi.builders import  parse_volume_id
+from vast_csi.common.exceptions import VastCsiException
 from vast_csi.exceptions import Abort, LookupFieldError
 from vast_csi.session import instantiate_session_from_secret, VmsSession
 from vast_csi.luks_utils import get_luks_manager, LuksManager
 from vast_csi.metrics import get_metrics_registry
 from vast_csi.mtls_utils import get_mtls_manager
+from vast_csi.ev_trust import enforce_inline_ev_trust, require_ev_vms_session
 from vast_csi.quantity import parse_quantity
 from vast_csi.logging import logger
 
 CONF = None
 META_FILE_NAME = ".vast-csi-meta"
+
+# Per-RPC fields stripped from response logs only (gRPC return value unchanged).
+# DriverGrantBucketAccess: credentials hold S3 secret keys; account_id stays.
+_RESPONSE_LOG_CLEAR_FIELDS = {
+    "DriverGrantBucketAccess": ("credentials",),
+}
+
+
+def format_rpc_response_for_log(ret, method: str = "") -> str:
+    """Pretty-print RPC response for logs without mutating ``ret``."""
+    clear = _RESPONSE_LOG_CLEAR_FIELDS.get(method)
+    if not clear or not isinstance(ret, Message):
+        return pformat(ret)
+    logged = type(ret)()
+    logged.CopyFrom(ret)
+    for name in clear:
+        logged.ClearField(name)
+    return pformat(logged)
 
 
 # Request ID counter for unique request tracking
@@ -127,11 +148,13 @@ class Instrumented:
             else:
                 raise Exception(f"too many cluster names specified: {', '.join(cluster_names)}")
 
-            log(f"{peer} >>> [{uid}] {method} ({cluster_name or '-'}):")
-
-            if params:
-                for line in stringify_dict(params):
-                    log(f"({method})    {line}")
+            structlog.contextvars.clear_contextvars()
+            structlog.contextvars.bind_contextvars(
+                request_id=uid,
+                method=method,
+                **{fld: params[fld] for fld in ("volume_id", "snapshot_id") if fld in params},
+            )
+            log("\n    ".join([f"{peer} >>> [{uid}] {method} ({cluster_name or '-'})", *stringify_dict(params)]))
 
             # Handle source session (vms_session)
             if "vms_session" in required_params:
@@ -207,8 +230,7 @@ class Instrumented:
                     UNKNOWN,
                     f"[{method}]. Unable to accomplish request to {resource}. {text}, <{reason}({status_code})>"
                 )
-            except TException as exc:
-                # Any exception inherited from TException
+            except VastCsiException as exc:
                 logger.exception(f"[{uid}] Exception during {method}")
                 context.abort(UNKNOWN, f"[{method}]. {exc.render(color=False)}")
             except Exception as exc:
@@ -216,9 +238,10 @@ class Instrumented:
                 text = str(exc)
                 context.abort(UNKNOWN, f"[{method}]: {text}")
             if ret:
-                log(f"{peer} <<< {method}:")
-                for line in pformat(ret).splitlines():
-                    log(f"    {line}")
+                log("\n    ".join([
+                    f"{peer} <<< [{uid}] {method}",
+                    *format_rpc_response_for_log(ret, method).splitlines(),
+                ]))
             log(f"[{uid}] {peer} --- {method}: Done")
             return ret
 
@@ -503,6 +526,10 @@ class NodeBase(csi_grpc.NodeServicer):
         This method implements the logic of a mixin that creates the publish context for ephemeral (EV) volumes.
         It handles the necessary volume creation and publishing steps required for ephemeral volumes.
         """
+        # Single EV trust choke (gated by inlineEphemeralStrictTrust / X_CSI_INLINE_EPHEMERAL_STRICT_TRUST).
+        enforce_inline_ev_trust(
+            vms_session, volume_context, strict=CONF.inline_ephemeral_strict_trust
+        )
         if "size" in volume_context:
             required_bytes = int(parse_quantity(volume_context["size"]))
             capacity_range = Bunch(required_bytes=required_bytes)
@@ -526,7 +553,6 @@ class NodeBase(csi_grpc.NodeServicer):
             volume_capabilities=[ev_capability],
             capacity_range=capacity_range,
             parameters=volume_context,
-            is_ephemeral=True,
             **create_vol_kwargs,
         )
         volume_context.update(dict(resp.volume.volume_context))
@@ -614,6 +640,8 @@ class NodeBase(csi_grpc.NodeServicer):
         cred_key = CONF.cred_serialization_key
         fallback = CONF.fallback_to_deser
 
+        # Skip DeleteVolume for legacy inline-EV meta that attached via bucket_name
+        # (pre-ban). New EVs cannot set bucket_name; create-style EVs still clean up here.
         if meta.get("is_ephemeral") and not meta.get("bucket_name"):
             if vms_session_data := meta.get("vms_session"):
                 vms_session = VmsSession.deserialize(
@@ -622,12 +650,9 @@ class NodeBase(csi_grpc.NodeServicer):
                     cred_key=cred_key,
                     fallback_to_deser=fallback,
                 )
-            elif not vms_session:
-                raise Abort(
-                    FAILED_PRECONDITION,
-                    "Ephemeral Volume provisioning requires "
-                    "configuring a global VMS credentials secret or nodePublishSecretRef secret reference."
-                )
+            elif CONF.inline_ephemeral_strict_trust:
+                # No serialized session: request session must be volume-scoped (not chart global).
+                require_ev_vms_session(vms_session)
             if luks_manager_data := meta.get("luks_manager"):
                 luks_manager = LuksManager.deserialize(
                     volume_id,

@@ -79,7 +79,7 @@ from prometheus_client import (
 )
 from plumbum.commands.processes import ProcessTimedOut
 from plumbum import ProcessExecutionError
-from easypy.caching import cached_property
+from vast_csi.common.caching import cached_property
 
 from vast_csi.logging import logger
 from vast_csi.exceptions import Abort

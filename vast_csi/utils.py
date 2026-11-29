@@ -1,5 +1,10 @@
+import contextvars
+import enum
+import errno
+
 import os
 import re
+import signal
 import uuid
 import psutil
 import threading
@@ -9,13 +14,15 @@ from datetime import datetime, timedelta
 from ipaddress import summarize_address_range, ip_address
 from base64 import b32encode
 from random import getrandbits
+from subprocess import TimeoutExpired
 from requests.exceptions import HTTPError  # noqa
 
-from plumbum import local
-from easypy.caching import locking_cache
-from easypy.collections import listify
+from plumbum import ProcessExecutionError, local
+from vast_csi.common.caching import locking_cache
+from vast_csi.common.iterables import listify
 from . import csi_types as types
 from .exceptions import Abort
+from .logging import logger
 
 # fstype of the .vast-csi-meta overlay. Never a published volume.
 META_TMPFS_FSTYPE = "tmpfs"
@@ -113,7 +120,8 @@ def run_with_timeout(func, timeout, *args, **kwargs):
             result['error'] = e
             result['completed'] = True
     
-    thread = threading.Thread(target=worker, daemon=True)
+    # copy_context() keeps the caller's bound log fields (request_id, volume_id) in the worker
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(worker,), daemon=True)
     thread.start()
     thread.join(timeout=timeout)
     
@@ -124,6 +132,57 @@ def run_with_timeout(func, timeout, *args, **kwargs):
         raise result['error']
     
     return result['value']
+
+
+
+_SUBPROCESS_KILL_GRACE_SECONDS = 5.0
+
+
+def _subprocess_text(proc, data):
+    """plumbum's communicate() returns bytes. run() is what used to decode them."""
+    if not data:
+        return ""
+    if isinstance(data, bytes):
+        encoding = getattr(proc, "custom_encoding", None) or "utf-8"
+        return data.decode(encoding, "replace")
+    return data
+
+
+def run_subprocess(command, timeout=None, *, log_prefix=""):
+    """Run a plumbum command and kill its process group if it outlives `timeout`."""
+
+    proc = command.popen(new_session=True)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            stdout, stderr = proc.communicate(timeout=_SUBPROCESS_KILL_GRACE_SECONDS)
+        except TimeoutExpired:
+            logger.error(
+                f"{log_prefix}pid {proc.pid} did not exit after SIGKILL; "
+                f"it is stuck in the kernel"
+            )
+            raise TimeoutError(
+                f"command did not finish in {timeout}s; killed pid {proc.pid}"
+            )
+        stdout = _subprocess_text(proc, stdout)
+        stderr = _subprocess_text(proc, stderr)
+        for line in f"{stdout}\n{stderr}".splitlines():
+            if line.strip():
+                logger.info(f"{log_prefix}{line}")
+        raise TimeoutError(f"command did not finish in {timeout}s; killed pid {proc.pid}")
+    stdout = _subprocess_text(proc, stdout)
+    stderr = _subprocess_text(proc, stderr)
+    for line in f"{stdout}\n{stderr}".splitlines():
+        if line.strip():
+            logger.info(f"{log_prefix}{line}")
+    if proc.returncode != 0:
+        raise ProcessExecutionError(command.formulate(), proc.returncode, stdout, stderr)
+    return stdout, stderr
 
 
 def _get_mount_at(target_path, timeout, fstypes=None, skip_fstypes=None):
@@ -173,31 +232,51 @@ def get_mount(target_path, timeout=5):
     return get_volume_mount(target_path, timeout=timeout)
 
 
-def path_exists(path, timeout=5):
-    """
-    Check if a path exists with a timeout.
-    
-    Args:
-        path: Path to check (can be string or plumbum path object)
-        timeout: Timeout in seconds (default: 5). If the exists check
-                 takes longer than this (e.g., due to unreachable NFS mount),
-                 a TimeoutError will be raised.
+class PublishPathState(enum.Enum):
+    """Result of a bounded stat of a path."""
+
+    MISSING = "missing"        # ENOENT — directory is already gone
+    PRESENT = "present"        # stat succeeded (local dir or healthy mount)
+    CORRUPTED = "corrupted"    # unreachable / stale mount (stat failed, not ENOENT)
+    TIMED_OUT = "timed_out"    # stat did not return within the timeout
+    ERROR = "error"            # some other OSError
+
+
+# errnos from a stuck NFS (or similar) mount: path is still there, server did not
+# answer. Soft give-up and hard-client timeout both commonly surface as ETIMEDOUT.
+_CORRUPTED_MOUNT_ERRNOS = frozenset({
+    errno.ENOTCONN,
+    errno.ESTALE,
+    errno.EIO,
+    errno.EACCES,
+    errno.EHOSTDOWN,
+    errno.EWOULDBLOCK,
+    errno.ENODEV,
+    errno.ETIMEDOUT,
+})
+
+
+def probe_path(path, timeout) -> PublishPathState:
+    """Bounded stat. ENOENT is the only "already gone" result.
+
+    Callers pass ``CONF.mount_umount_timeout`` (Helm ``mountUmountTimeout``).
     """
 
-    def check_exists():
-        # Convert plumbum path to string if needed
-        path_str = str(path)
-        return os.path.exists(path_str)
-    
+    def check():
+        try:
+            os.stat(str(path))
+            return PublishPathState.PRESENT
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return PublishPathState.MISSING
+            if exc.errno in _CORRUPTED_MOUNT_ERRNOS:
+                return PublishPathState.CORRUPTED
+            return PublishPathState.ERROR
+
     try:
-        return run_with_timeout(check_exists, timeout)
+        return run_with_timeout(check, timeout)
     except TimeoutError:
-        error_msg = (
-            f"path_exists() timed out after {timeout}s while checking {path}. "
-            f"This usually indicates an unreachable NFS mount. "
-            f"Check network connectivity to NFS server."
-        )
-        raise TimeoutError(error_msg)
+        return PublishPathState.TIMED_OUT
 
 
 def nice_format_traceback(self):

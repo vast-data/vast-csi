@@ -2,10 +2,31 @@
 Parameter serializers for StorageClass / SnapshotClass / BucketClass maps.
 */}}
 
+{{/*
+Decimal string for class parameters. YAML unquoted numbers are float64 in Helm;
+toString/quote then emit scientific notation (1e+06, 2.147483647e+09).
+Integral floats → %.0f; non-integral floats keep toString.
+*/}}
+{{- define "vast.common.params.decimalString" -}}
+{{- if kindIs "float64" . -}}
+{{- if eq (floor .) . -}}
+{{- printf "%.0f" . -}}
+{{- else -}}
+{{- . | toString -}}
+{{- end -}}
+{{- else -}}
+{{- . | toString -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "vast.common.params.keyValue" -}}
 {{- range $key, $value := .values }}
-  {{- if and $value (ne $value (quote "")) }}
-{{ $key }}: {{ if kindIs "int" $value }}{{ $value | quote }}{{ else }}{{ $value }}{{ end }}
+  {{- if or (kindIs "int" $value) (kindIs "int64" $value) (kindIs "float64" $value) }}
+  {{- if $value }}
+{{ $key }}: {{ include "vast.common.params.decimalString" $value | quote }}
+  {{- end }}
+  {{- else if and $value (ne $value (quote "")) }}
+{{ $key }}: {{ $value }}
   {{- end }}
 {{- end }}
 {{- end -}}

@@ -7,15 +7,15 @@ from collections import defaultdict
 from contextlib import contextmanager, nullcontext
 from tempfile import TemporaryDirectory
 
-from easypy.units import MINUTE
-from easypy.timing import timing
+from vast_csi.common.units import MINUTE
+from vast_csi.common.timing import timing
 from requests.exceptions import HTTPError  # noqa
 from plumbum import local, cmd, ProcessExecutionError, FG
 from plumbum.commands.processes import ProcessTimedOut
 from vast_csi.logging import logger
 from vast_csi.exceptions import Abort, FilesystemIntegrityError, MountFailed, UmountTimedOut
 from vast_csi import csi_types as types
-from vast_csi.utils import run_with_timeout
+from vast_csi.utils import run_subprocess, run_with_timeout
 
 
 PROC_MOUNT_INFO = "/proc/self/mountinfo"
@@ -592,10 +592,12 @@ def mount(
     )
 
     def do_mount():
-        executable["-vvv", src, tgt] & logger.pipe_info("mount: ")
+        run_subprocess(executable["-vvv", src, tgt], timeout=timeout or None, log_prefix="mount: ")
         if need_ro_remount:
             logger.info(f"Remounting {tgt!r} as read-only")
-            cmd.mount["-o", "remount,ro", tgt] & logger.pipe_info("mount: ")
+            run_subprocess(
+                cmd.mount["-o", "remount,ro", tgt], timeout=timeout or None, log_prefix="mount: ",
+            )
 
     if metrics_registry:
         metrics_manager = metrics_registry.mount(metrics_operation)
@@ -604,10 +606,7 @@ def mount(
 
     with metrics_manager, timing() as timer:
         try:
-            if timeout:
-                run_with_timeout(do_mount, timeout)
-            else:
-                do_mount()
+            do_mount()
         except (TimeoutError, ProcessTimedOut):
             raise MountFailed(
                 detail=f"mount timed out after {timeout}s",
@@ -658,7 +657,7 @@ def umount(path, ignore_not_mounted=False, lazy=False, metrics_registry=None, me
             flags.extend(["-t", fs_type])
         if lazy:
             flags.append("-l")
-        return cmd.umount[flags + [path]].run()
+        run_subprocess(cmd.umount[flags + [path]], timeout=timeout or None, log_prefix="umount: ")
 
     if metrics_registry:
         metrics_manager = metrics_registry.umount(metrics_operation)
@@ -667,10 +666,7 @@ def umount(path, ignore_not_mounted=False, lazy=False, metrics_registry=None, me
 
     with metrics_manager, timing() as timer:
         try:
-            if timeout:
-                run_with_timeout(do_umount, timeout)
-            else:
-                do_umount()
+            do_umount()
         except TimeoutError:
             raise UmountTimedOut(f"umount timed out after {timeout}s for path: {path}")
         except ProcessExecutionError as exc:
@@ -719,7 +715,7 @@ def temporary_mount(src, tgt_dir, fs_type, readonly=False, timeout=None):
 
 
 
-def format_device(requested_fs: str, device: str, format_args: str = None):
+def format_device(requested_fs: str, device: str, format_args=None):
     """
       Formats a given block device with the specified filesystem type.
       This function first checks the current filesystem on the device. If the device
@@ -740,7 +736,10 @@ def format_device(requested_fs: str, device: str, format_args: str = None):
         )
     args = MKFS_ARGS.get(requested_fs, [])[:]
     if format_args:
-        args += split(format_args)
+        if isinstance(format_args, str):
+            args += split(format_args)
+        else:
+            args += [str(a) for a in format_args]
     args.append(str(device))
     logger.info(f"{requested_fs} fs type has been requested with {args=}. Formatting device.")
     local[f"mkfs.{requested_fs}"][args] & logger.pipe_info(f"{requested_fs}: ", line_timeout=10 * MINUTE)

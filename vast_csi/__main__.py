@@ -1,7 +1,7 @@
 import os
 import sys
 import argparse
-from easypy.bunch import Bunch
+from vast_csi.common.bunch import Bunch
 
 
 def main():

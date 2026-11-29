@@ -12,15 +12,16 @@
 #    WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 #    License for the specific language governing permissions and limitations
 #    under the License.
+import json
 import os.path
 from contextlib import contextmanager, nullcontext
 
 from plumbum import local, cmd, ProcessExecutionError
 import grpc
 
-from easypy.timing import timing
-from easypy.tokens import CONTROLLER_AND_NODE, CONTROLLER, NODE
-from easypy.caching import cached_property
+from vast_csi.common.timing import timing
+from vast_csi.configuration import CONTROLLER_AND_NODE, CONTROLLER, NODE
+from functools import cached_property
 
 from vast_csi.logging import logger
 from vast_csi.proto import csi_pb2_grpc as csi_grpc
@@ -33,6 +34,7 @@ from vast_csi.csi_types import (
     ABORTED,
     UNKNOWN,
     INTERNAL,
+    UNAVAILABLE,
 )
 from vast_csi.builders import (
     EmptyBlockVolumeBuilder,
@@ -71,6 +73,10 @@ from vast_csi.utils import (
     string_to_proto_timestamp,
     get_random_fqdn_prefix,
     string_to_static_uuid,
+    probe_path,
+    PublishPathState,
+    run_with_timeout,
+    run_subprocess,
 )
 from vast_csi.filesystem_utils import (
     get_filesystem_type,
@@ -211,6 +217,11 @@ def remove_path_if_not_mounted(path):
             dest_path=path, resolve_symlink=CONF.resolve_mount_symlinks,
     ):
         raise Exception(f"Path {path} is mounted. Cannot remove.")
+    state = probe_path(path, timeout=CONF.mount_umount_timeout)
+    if state in (PublishPathState.CORRUPTED, PublishPathState.TIMED_OUT, PublishPathState.ERROR):
+        raise Abort(UNAVAILABLE, f"{path} is {state.value}; not removing")
+    if state is PublishPathState.MISSING:
+        return
     path.delete()
 
 
@@ -641,9 +652,11 @@ class BlockNode(NodeBase, Instrumented):
 
         if volume_capabilities.is_filesystem:
             fs_type = volume_capabilities.fs_type
+            raw_fmt_opts = volume_context.get("format_options")
+            format_args = json.loads(raw_fmt_opts) if raw_fmt_opts else None
             logger.info(f"Formatting device {device_path} with {fs_type} filesystem (this may take several minutes for large volumes)...")
             with timing() as timer:
-                formatted = format_device(requested_fs=fs_type, device=device_path)
+                formatted = format_device(requested_fs=fs_type, device=device_path, format_args=format_args)
             if formatted:
                 logger.info(f"Device {device_path} formatted successfully in {timer.elapsed:.2f}s")
 
@@ -748,7 +761,11 @@ class BlockNode(NodeBase, Instrumented):
                 # On a subsequent NodePublishVolume retry the existing ro bind would
                 # cause losetup to fail.  Restore rw so the next losetup attempt works.
                 logger.info(f"ROX block: remounting existing publish bind {target_path} rw for losetup retry")
-                cmd.mount["-o", "remount,rw", target_path].run()
+                run_subprocess(
+                    cmd.mount["-o", "remount,rw", target_path],
+                    timeout=CONF.mount_umount_timeout,
+                    log_prefix="mount: ",
+                )
             return types.NodePublishResp()  # idempotent
         is_ephemeral = volume_context.get("csi.storage.k8s.io/ephemeral") == "true"
         logger.info(f"Volume type: {'Ephemeral' if is_ephemeral else 'Persistent'}")
@@ -757,11 +774,6 @@ class BlockNode(NodeBase, Instrumented):
                 raise Abort(
                     FAILED_PRECONDITION,
                     "Ephemeral volumes are disabled when provisioningMode is static",
-                )
-            if not vms_session:
-                raise Exception(
-                    "Ephemeral Volume provisioning requires "
-                    "configuring a global VMS credentials secret or nodePublishSecretRef secret reference."
                 )
             # EV has no kubelet staging path. Device bind is <target_path>/device.
             # CSI inline EV is filesystem-only; overlay tmpfs before that bind
@@ -858,7 +870,11 @@ class BlockNode(NodeBase, Instrumented):
             )
             target_path.open("a").close()
             if is_rox_block:
-                cmd.mount["-o", "remount,rw", device_bind_path].run()
+                run_subprocess(
+                    cmd.mount["-o", "remount,rw", device_bind_path],
+                    timeout=CONF.mount_umount_timeout,
+                    log_prefix="mount: ",
+                )
             with resource_locked(str(target_path), abort_on_error=True) as lock:
                 lock.set_message(f"Mount already in progress for {target_path!r} — retry later")
                 mount(
@@ -898,7 +914,15 @@ class BlockNode(NodeBase, Instrumented):
                 umount(target_path, lazy=True, ignore_not_mounted=True, metrics_registry=metrics_registry)
         else:
             logger.info(f"Device not found at {target_path}")
-        if meta_file.exists():
+        state = probe_path(target_path, timeout=CONF.mount_umount_timeout)
+        if state in (PublishPathState.CORRUPTED, PublishPathState.TIMED_OUT, PublishPathState.ERROR):
+            logger.warning(f"{target_path} is {state.value}; skipping meta removal")
+            try:
+                umount_tmpfs(target_path, timeout=CONF.mount_umount_timeout)
+            except (UmountTimedOut, ProcessExecutionError) as exc:
+                logger.warning(f"tmpfs umount skipped for {target_path}: {exc}")
+            return types.NodeUnpublishResp()
+        if state is PublishPathState.PRESENT and meta_file.exists():
             meta = self._read_and_process_meta_file(
                 meta_file=meta_file,
                 volume_id=volume_id,
@@ -975,7 +999,11 @@ class BlockNode(NodeBase, Instrumented):
                 #    1. Volume is created
                 #    2. Volume is expanded
                 #    3. Volume is published
-                with device_rw(device_path, mount_path=None, enabled=is_ro):
+                with device_rw(
+                        device_path,
+                        mount_path=None, enabled=is_ro,
+                        remount_timeout=CONF.mount_umount_timeout,
+                ):
                     with temporary_mount(
                             src=device_path, tgt_dir=staging_target_path, fs_type=fs_type
                     ) as temp_mount:
@@ -983,7 +1011,11 @@ class BlockNode(NodeBase, Instrumented):
             else:
                 # Existing mount was created while the device was blockdev --setro, so Linux
                 # auto-applied MS_RDONLY.
-                with device_rw(device_path, mount_path=volume_path, enabled=is_ro):
+                with device_rw(
+                    device_path,
+                    mount_path=volume_path, enabled=is_ro,
+                    remount_timeout=CONF.mount_umount_timeout,
+                ):
                     resize_device(device=device_path, target_mount=volume_path, fs_type=fs_type)
         else:
             existing_capacity = get_device_size(origin_device_path)
@@ -1007,8 +1039,17 @@ class BlockNode(NodeBase, Instrumented):
         if target_mount.has_blockdev_root:
             # Get the device path associated with the mount
             return self._get_block_stats(target_mount.block_device)
-        else:
-            return self._get_fs_stats(volume_path)
+        # statvfs on a filesystem whose NVMe target is dead blocks in the kernel.
+        timeout = CONF.mount_umount_timeout
+        state = probe_path(volume_path, timeout=timeout)
+        if state is PublishPathState.MISSING:
+            raise Abort(NOT_FOUND, f"{volume_path} does not exist")
+        if state is not PublishPathState.PRESENT:
+            raise Abort(UNAVAILABLE, f"{volume_path} is {state.value}")
+        try:
+            return run_with_timeout(self._get_fs_stats, timeout, volume_path)
+        except TimeoutError:
+            raise Abort(UNAVAILABLE, f"statvfs on {volume_path} timed out after {timeout}s")
 
 
 def serve(server: grpc.Server, conf: Config):

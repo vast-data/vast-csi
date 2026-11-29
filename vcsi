@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# vast-csi one-shot test / remote runner (bash).
+#
+# Examples:
+#   ./vcsi -R vastdata@l6011:vast-csi -t
+#   ./vcsi -R vastdata@l6011:vast-csi -t nfs
+#   ./vcsi -t --endpoint l6011
+#   ./vcsi -t unit
+#   ./vcsi -t unit-ci
+#   ./vcsi --clean-venv -t unit
+
+set -euo pipefail
+
+VCSI_REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/vcsi-lib.sh
+source "$VCSI_REPO_ROOT/scripts/vcsi-lib.sh"
+
+if [[ -t 1 ]]; then
+  VCSI_NC='\033[0m'
+  VCSI_RED='\033[0;31m'
+  VCSI_GREEN='\033[0;32m'
+  VCSI_YELLOW='\033[1;33m'
+  VCSI_BLUE='\033[0;34m'
+else
+  VCSI_NC='' VCSI_RED='' VCSI_GREEN='' VCSI_YELLOW='' VCSI_BLUE=''
+fi
+export VCSI_NC VCSI_RED VCSI_GREEN VCSI_YELLOW VCSI_BLUE
+
+REMOTE=""
+RUN_TEST=0
+SUITE="e2e"
+CLEAN_VENV=0
+EXTRA_ARGS=()
+ORIGINAL_ARGS=("$@")
+
+usage() {
+  cat <<'EOF'
+vast-csi helper (vcsi)
+
+Usage: ./vcsi [OPTIONS]
+
+Options:
+  -R, --remote HOST:DIR   Sync repo to remote and re-run ./vcsi there
+  -t, --test [SUITE]      Run tests (default suite: e2e = nfs+block+cosi)
+  --endpoint HOST         VAST_ENDPOINT override
+  --clean-venv            Remove .venv then poetry install
+  --skip-clean            Do not helm-uninstall prior CSI releases
+  --yes                   Auto-yes kube install prompt
+  -h, --help              Show this help
+
+Suites for -t:
+  e2e (default) | nfs | block | cosi | mtls | unit | unit-ci | unit-cov
+
+  unit-ci  same pytest flags as CI (docker run IMAGE test / vast_csi test)
+
+Examples:
+  ./vcsi -R vastdata@l6011:vast-csi -t
+  ./vcsi -R vastdata@l6011:vast-csi -t nfs
+  ./vcsi -t --endpoint l6011
+  ./vcsi -t unit
+  ./vcsi -t unit-ci
+  ./vcsi -R vastdata@l6011:vast-csi -t unit-ci
+  ./vcsi -t unit-cov
+  ./vcsi --clean-venv -t unit
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -R|--remote)
+      if [[ $# -lt 2 ]]; then
+        vcsi_err "-R requires HOST:DIR"
+        exit 2
+      fi
+      REMOTE="$2"
+      shift 2
+      ;;
+    --remote=*)
+      REMOTE="${1#*=}"
+      shift
+      ;;
+    -t|--test)
+      RUN_TEST=1
+      shift
+      if [[ $# -gt 0 && ! "$1" =~ ^- ]]; then
+        SUITE="$1"
+        shift
+      fi
+      ;;
+    --test=*)
+      RUN_TEST=1
+      SUITE="${1#*=}"
+      shift
+      ;;
+    --endpoint)
+      if [[ $# -lt 2 ]]; then
+        vcsi_err "--endpoint requires HOST"
+        exit 2
+      fi
+      VCSI_ENDPOINT_OVERRIDE="$2"
+      export VCSI_ENDPOINT_OVERRIDE
+      shift 2
+      ;;
+    --endpoint=*)
+      VCSI_ENDPOINT_OVERRIDE="${1#*=}"
+      export VCSI_ENDPOINT_OVERRIDE
+      shift
+      ;;
+    --clean-venv)
+      CLEAN_VENV=1
+      shift
+      ;;
+    --skip-clean)
+      VCSI_SKIP_CLEAN=1
+      export VCSI_SKIP_CLEAN
+      shift
+      ;;
+    --yes|-y)
+      VCSI_YES=1
+      export VCSI_YES
+      shift
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+# --- Remote: sync then re-exec ./vcsi without -R ---
+if [[ -n "$REMOTE" ]]; then
+  vcsi_info "Executing on remote: $REMOTE"
+  SYNC="$VCSI_REPO_ROOT/scripts/sync-and-ssh"
+  if [[ ! -x "$SYNC" ]]; then
+    chmod +x "$SYNC" 2>/dev/null || true
+  fi
+
+  # Rebuild argv without -R/--remote and its value.
+  FILTERED=()
+  skip_next=0
+  for arg in "${ORIGINAL_ARGS[@]}"; do
+    if [[ "$skip_next" == "1" ]]; then
+      skip_next=0
+      continue
+    fi
+    case "$arg" in
+      -R|--remote)
+        skip_next=1
+        continue
+        ;;
+      --remote=*)
+        continue
+        ;;
+    esac
+    FILTERED+=("$arg")
+  done
+
+  # Default endpoint from remote host when caller did not set one.
+  if [[ -z "${VCSI_ENDPOINT_OVERRIDE:-}" && -z "${VAST_ENDPOINT:-}" ]]; then
+    VAST_ENDPOINT=$(vcsi_short_host "$REMOTE")
+    export VAST_ENDPOINT
+  fi
+  export VCSI_REMOTE_SPEC="$REMOTE"
+
+  REMOTE_CMD="./vcsi"
+  for arg in "${FILTERED[@]}"; do
+    REMOTE_CMD+=" $(printf '%q' "$arg")"
+  done
+
+  VCSI_STYLE=1 VCSI_QUIET="${VCSI_QUIET:-}" \
+    exec "$SYNC" --use-rsync "$REMOTE" "$REMOTE_CMD"
+fi
+
+vcsi_load_dotenv
+
+if [[ "$RUN_TEST" != "1" ]]; then
+  usage
+  exit 2
+fi
+
+# Validate suite early
+if ! vcsi_make_target_for_suite "$SUITE" >/dev/null; then
+  vcsi_err "Unknown suite: $SUITE"
+  usage
+  exit 2
+fi
+
+vcsi_ensure_venv "$CLEAN_VENV"
+
+if [[ "$SUITE" != "unit" && "$SUITE" != "unit-cov" ]]; then
+  vcsi_ensure_kube
+  vcsi_clean_csi
+  vcsi_ensure_prereqs "$SUITE"
+fi
+
+vcsi_run_tests "$SUITE" "${EXTRA_ARGS[@]}"

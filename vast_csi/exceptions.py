@@ -1,6 +1,6 @@
 import grpc
-from easypy.exceptions import TException
-from easypy.sync import PredicateNotSatisfied
+
+from vast_csi.common.exceptions import PredicateNotSatisfied, VastCsiException
 
 
 class Abort(Exception):
@@ -13,15 +13,15 @@ class Abort(Exception):
         return self.args[1]
 
 
-class ApiError(TException):
+class ApiError(VastCsiException):
     template = "HTTP {response.status_code}: {response.text}"
 
 
-class OperationNotSupported(TException):
+class OperationNotSupported(VastCsiException):
     template = "Cluster does not support this operation - {op!r} (needs {required_version}, got {current_version})"
 
 
-class LookupFieldError(TException):
+class LookupFieldError(VastCsiException):
     template = "Could not find {field}."
 
 
@@ -57,7 +57,7 @@ class XprtsecValidationError(Abort):
         return self._message
 
 
-class MountFailed(TException):
+class MountFailed(VastCsiException):
     template = "Mounting {src} failed"
 
 
@@ -86,15 +86,15 @@ class VolumeAlreadyExists(BuilderFailed):
     pass
 
 
-class CapValidationError(TException):
+class CapValidationError(VastCsiException):
     template = "Capability {cap} didn't pass validation. Reason: {reason}."
 
 
-class TaskFailed(PredicateNotSatisfied, TException):
+class TaskFailed(PredicateNotSatisfied):
     template = "Task {task} named {name} with id {id} has failed. Reason: {reason}."
 
 
-class NVMEConnectionFailed(TException):
+class NVMEConnectionFailed(VastCsiException):
     template = "NVME connection to {host_nqn} failed"
 
 
@@ -102,13 +102,13 @@ class NoRecordsFound(Exception):
     ...
 
 
-class WaitResourceFailed(TException, PredicateNotSatisfied):
+class WaitResourceFailed(PredicateNotSatisfied):
     template = "resources '{resource}' failed to satisfy {condition} condition"
 
 
-class PpathConflict(TException):
+class PpathConflict(VastCsiException):
     template = "Cannot create protected path '{requested_name}': source directory '{source_dir}' is already protected by existing path '{existing_name}'"
 
 
-class VolumeGroupValidationError(TException):
+class VolumeGroupValidationError(VastCsiException):
     template = "Volume group replication requires all volumes to share the same {resource_type}"

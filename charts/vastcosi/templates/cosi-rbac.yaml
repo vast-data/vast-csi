@@ -9,10 +9,15 @@ metadata:
 rules:
 - apiGroups: ["objectstorage.k8s.io"]
   resources: ["buckets", "bucketaccesses", "bucketclaims", "bucketaccessclasses", "buckets/status", "bucketaccesses/status", "bucketclaims/status", "bucketaccessclasses/status"]
-  verbs: ["get", "list", "watch", "update", "create", "delete"]
+  # patch: delete-heal / annotation poke uses merge patch (SetAnnotationAndUpdate).
+  verbs: ["get", "list", "watch", "update", "patch", "create", "delete"]
 # Required to own *-flat Secrets/ConfigMaps (OwnerReferencesPermissionEnforcement).
 - apiGroups: ["objectstorage.k8s.io"]
   resources: ["bucketaccesses/finalizers"]
+  verbs: ["update"]
+# Required to strip orphan bucketaccess-bucket-protection on Buckets.
+- apiGroups: ["objectstorage.k8s.io"]
+  resources: ["buckets/finalizers"]
   verbs: ["update"]
 - apiGroups: ["coordination.k8s.io"]
   resources: ["leases"]

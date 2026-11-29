@@ -6,6 +6,24 @@ description: >
 spec:
   description: Spec defines the desired state of VastExtensionsManager.
   properties:
+    verifySsl:
+      description: >-
+        Verify VMS TLS certificates when the extensions controller calls the
+        VAST REST API. Default true; set false only for self-signed VMS without a CA.
+      type: boolean
+      default: {{ .Values.verifySsl }}
+    sslCert:
+      description: >-
+        PEM CA certificate for verifying the VAST REST API. Mutually exclusive
+        with sslCertsSecretName. Chart creates Secret csi-vast-ca-bundle when set.
+      type: string
+      default: {{ .Values.sslCert | quote }}
+    sslCertsSecretName:
+      description: >-
+        Existing Secret name with key ca-bundle.crt for VMS TLS verification.
+        Mutually exclusive with sslCert.
+      type: string
+      default: {{ .Values.sslCertsSecretName | quote }}
     webhook:
       description: Webhook server infrastructure (HTTPS port, TLS).
       type: object
@@ -235,6 +253,24 @@ spec:
   urn:alm:descriptor:com.tectonic.ui:fieldDependency:image.useCustomRepositories:true
 
 specDescriptors:
+  - description: Verify VMS TLS certificates for extensions-controller REST clients.
+    displayName: Verify SSL
+    path: verifySsl
+    x-descriptors:
+      - urn:alm:descriptor:com.tectonic.ui:booleanSwitch
+      - urn:alm:descriptor:com.tectonic.ui:advanced
+  - description: PEM CA certificate for VMS TLS verification (mutually exclusive with sslCertsSecretName).
+    displayName: SSL Certificate
+    path: sslCert
+    x-descriptors:
+      - urn:alm:descriptor:com.tectonic.ui:text
+      - urn:alm:descriptor:com.tectonic.ui:advanced
+  - description: Existing Secret with ca-bundle.crt for VMS TLS verification (mutually exclusive with sslCert).
+    displayName: SSL Certs Secret Name
+    path: sslCertsSecretName
+    x-descriptors:
+      - urn:alm:descriptor:com.tectonic.ui:text
+      - urn:alm:descriptor:com.tectonic.ui:advanced
   - description: Replication controller, CSI-Addons cluster controller, and admission webhook configuration.
     displayName: Replication
     path: replication
@@ -447,6 +483,9 @@ example:
     name: extensions-manager
     namespace: vast-csi
   spec:
+    verifySsl: {{ .Values.verifySsl }}
+    sslCert: {{ .Values.sslCert | quote }}
+    sslCertsSecretName: {{ .Values.sslCertsSecretName | quote }}
     replication:
       devLogging: {{ .Values.replication.devLogging }}
       maxConcurrentReconciles: {{ .Values.replication.maxConcurrentReconciles }}

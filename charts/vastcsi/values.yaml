@@ -14,8 +14,11 @@ secretName: ""
 # API endpoint of VAST appliance - should be provided by user if secretName is not provided in StorageClass attributes
 endpoint: ""
 
-# Set true to enable certificate validity test
-verifySsl: false
+# Verify VMS TLS certificates (extensions-controller --ssl-verify and driver X_CSI_ENABLE_VMS_SSL_VERIFICATION).
+# Self-signed VMS needs sslCert / sslCertsSecretName / credentials ssl_cert, or set false.
+# With verify on and no custom CA, system trust is used; untrusted VMS fails at runtime TLS (not helm install).
+# Chart CA and credentials/SC ssl_cert are ignored when verifySsl is false.
+verifySsl: true
 
 # Path (absolute or relative) to SSL certificate for verifying the VAST REST API.
 # Must be set using `set-file` option eg `--set-file sslCert=< path to sslCert.crt >`
@@ -49,7 +52,7 @@ useLocalIpForMount: ""
 # and an error will be returned. This prevents the driver from getting stuck indefinitely
 # due to network issues or unresponsive NFS servers.
 mountUmountTimeout: 90
-# When true, a umount that times out is retried with lazy unmount (-l).
+# When true, a timed-out or failed umount (e.g. EBUSY) is retried with lazy unmount (-l).
 forceLazyUmountOnTimeout: true
 # Secret that encrypts EV credentials. Must contain a `key` field.
 # Empty: store credentials as plaintext JSON.
@@ -384,6 +387,12 @@ truncateSnapshotName: 128
 # http/https ports are not open.
 attachRequired: true
 
+# When true (default), CSI-inline EV requires nodePublishSecretRef and rejects
+# attach-to-existing volumeAttributes (bucket_name / schema / export_path).
+# Set false only for legacy compatibility — that reopens the inline-EV trust hole
+# (chart global VMS credential + Pod can target existing views).
+inlineEphemeralStrictTrust: true
+
 # The name of the CSI driver registered with Kubernetes.
 # This value is used to identify the driver in CSI objects like VolumeAttachments and CSINodes.
 csiDriverName: csi.vastdata.com
@@ -435,7 +444,7 @@ snapshotClasses: {}
 image:
   csiVastPlugin:
     repository: vastdataorg/csi
-    tag: v2.7.1  # the version of the Vast CSI driver
+    tag: v2.7.4  # the version of the Vast CSI driver
     imagePullPolicy: IfNotPresent
   csiAttacher:
     repository: registry.k8s.io/sig-storage/csi-attacher
@@ -477,8 +486,10 @@ image:
 
 controller:
   # runOnMaster flag indicated if CSI Controller should be run on master.
+  # Also adds standard master/control-plane NoSchedule tolerations (merged with tolerations below).
   runOnMaster: false
   # runOnControlPlane flag indicated if CSI Controller should be run on control plane node.
+  # Also adds standard control-plane/master NoSchedule tolerations (merged with tolerations below).
   runOnControlPlane: false
   # determine how DNS (Domain Name System) resolution should be handled within Pod.
   # available values: Default, ClusterFirstWithHostNet, ClusterFirst
@@ -724,8 +735,20 @@ node:
     # tlshd.conf and TLS truststore overrides for the csi-nfs-services sidecar.
     # Use when nodes lack tlshd or you need per-tenant NFS CA trust without
     # modifying host configuration (e.g. shared VIP + mTLS per StorageClass).
-    # When configMap and certificates.secretName are both set, tlshd always runs
-    # in the sidecar using the mounted ConfigMap/Secret (host tlshd is ignored).
+    # When configMap and certificates.secretName are both set, sidecar tlshd
+    # starts with the mounted ConfigMap/Secret. Host tlshd must be stopped and
+    # disabled on the node first (kernel handshake is node-global; a host agent
+    # would win and ignore the mounted truststore). Put the CA in the Secret —
+    # host /etc/pki paths are not visible in the container.
+    #
+    # Without overrides: leave configMap/secretName empty; if tlshd is listed in
+    # services, the sidecar skips starting it when the host already provides it.
+    #
+    # WARNING (mTLS + these overrides): do not run a mixed cluster where some
+    # CSI nodes still have host tlshd active and others do not. Stop and disable
+    # host tlshd on every worker that runs the CSI node DaemonSet before enabling
+    # overrides (sidecar refuses to start if host tlshd is still running). Nodes
+    # without overrides may still mix host vs sidecar tlshd as before.
     tlshd:
       # ConfigMap name for tlshd.conf (must be in the node pod namespace).
       # When set, replaces the host /etc/tlshd.conf hostPath mount.

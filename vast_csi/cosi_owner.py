@@ -6,6 +6,12 @@ from dataclasses import dataclass
 # origins checks (see resolve_existing_bucket_owner), not as a public value.
 _VALID_CONTEXTS = frozenset({"ad", "ldap", "local", "nis"})
 
+# POSIX UID is a signed 32-bit int on VAST local users.
+_UID_MAX = 2_147_483_647
+
+# VMS 400 body substring when create rejects a colliding POSIX uid.
+UID_COLLISION_NEEDLE = "user with the same uid already exists"
+
 
 class OwnerConfigError(ValueError):
     pass
@@ -25,6 +31,21 @@ class OwnerSpec:
     @property
     def is_managed(self) -> bool:
         return self.username is None
+
+
+@dataclass(frozen=True)
+class UserUidPool:
+    """Optional random POSIX UID range for managed local bucket owners.
+
+    UIDs are drawn from ``[min, min + count)`` (``hi`` is inclusive max).
+    """
+
+    min: int
+    count: int
+
+    @property
+    def hi(self) -> int:
+        return self.min + self.count - 1
 
 
 def resolve_owner(parameters: dict, *, bucket_name: str) -> OwnerSpec:
@@ -49,6 +70,47 @@ def resolve_owner(parameters: dict, *, bucket_name: str) -> OwnerSpec:
             f"bucket_owner {owner!r} must differ from the bucket name"
         )
     return OwnerSpec(username=owner, context=context)
+
+
+def parse_user_uid_pool(parameters: dict) -> UserUidPool | None:
+    """Parse optional managed-owner UID pool from BucketClass parameters.
+
+    Both ``user_uid_min`` and ``user_uid_count`` must be set together, or both
+    omitted. Omitted → create local user without uid (modern VMS). Set → random
+    uid in ``[min, min + count)``.
+    """
+    raw_min = parameters.pop("user_uid_min", None) or None
+    raw_count = parameters.pop("user_uid_count", None) or None
+    if raw_min is None and raw_count is None:
+        return None
+    if raw_min is None or raw_count is None:
+        raise OwnerConfigError(
+            "user_uid_min and user_uid_count must both be set, or both omitted"
+        )
+    try:
+        uid_min = int(raw_min)
+        uid_count = int(raw_count)
+    except (TypeError, ValueError) as exc:
+        raise OwnerConfigError(
+            f"user_uid_min and user_uid_count must be integers, got "
+            f"user_uid_min={raw_min!r}, user_uid_count={raw_count!r}"
+        ) from exc
+    if uid_min < 0:
+        raise OwnerConfigError(f"user_uid_min must be >= 0, got {uid_min}")
+    if uid_count < 1:
+        raise OwnerConfigError(f"user_uid_count must be >= 1, got {uid_count}")
+    last_uid = uid_min + uid_count - 1
+    if last_uid > _UID_MAX:
+        raise OwnerConfigError(
+            f"user_uid_min + user_uid_count - 1 exceeds {_UID_MAX} "
+            f"(got last uid {last_uid})"
+        )
+    return UserUidPool(min=uid_min, count=uid_count)
+
+
+def is_uid_collision_message(text: str) -> bool:
+    """True when VMS rejected user create because the POSIX uid is taken."""
+    return UID_COLLISION_NEEDLE in (text or "").lower()
 
 
 def resolve_existing_bucket_owner(vms_session, owner: OwnerSpec, tenant_id) -> str:

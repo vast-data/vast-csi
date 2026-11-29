@@ -5,6 +5,24 @@
 # Compute resources for csi-addons-controller-manager live under controller.resources.csiAddonsClusterManager.
 
 ####################
+# VMS TLS (extensions-controller REST clients)
+####################
+# Set true to verify VMS TLS certificates (default on; set false for self-signed VMS without a CA).
+# Forwarded as --ssl-verify to extensions-webhook and extensions-manager.
+# With verify on and no custom CA, system trust is used; untrusted VMS fails at runtime TLS (not helm/OLM install).
+# Chart CA (sslCert / sslCertsSecretName) is ignored when verifySsl is false.
+verifySsl: true
+
+# Path (absolute or relative) to SSL certificate for verifying the VAST REST API.
+# Must be set using `set-file` option eg `--set-file sslCert=< path to sslCert.crt >`
+# sslCertsSecretName secret and sslCert option are mutually exclusive. Make sure to use only one of them.
+sslCert: ""
+# Secret name containing an SSL certificate for verifying the VAST REST API
+# Example: kubectl create secret generic vast-tls --from-file=ca-bundle.crt=< path to sslCert.crt >
+# sslCertsSecretName secret and sslCert option are mutually exclusive. Make sure to use only one of them.
+sslCertsSecretName: ""
+
+####################
 # EXTENSIONS MANAGER
 ####################
 # Cluster-wide extensions manager: admission webhooks, replication controllers,

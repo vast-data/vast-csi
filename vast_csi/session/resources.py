@@ -8,18 +8,20 @@ with VAST VMS API endpoints (views, quotas, snapshots, etc.).
 from __future__ import annotations
 import os
 import json
+import logging
 from abc import ABC
 from enum import Enum
 from datetime import datetime
 from requests.exceptions import HTTPError
 from typing import TYPE_CHECKING
 
-from easypy.bunch import Bunch
-from easypy.units import HOUR, MINUTE, SECOND
-from easypy.sync import wait
-from easypy.collections import shuffled
-from easypy.semver import SemVer
-from easypy.collections import listify
+from vast_csi.common.bunch import Bunch
+from vast_csi.common.units import HOUR, MINUTE, SECOND
+from vast_csi.common.resilience import resilient
+from vast_csi.common.timing import wait
+from vast_csi.common.iterables import listify, shuffled
+from vast_csi.common.semver import SemVer
+
 
 from ..logging import logger
 from ..exceptions import NoRecordsFound, ApiError, WaitResourceFailed, Abort
@@ -296,6 +298,7 @@ class Version(VastResource):
 class Plugin(VastResource):
     resource_name = "plugins"
 
+    @resilient(msg="failed to report usage to VMS", log_level=logging.ERROR)
     @cache_on_arguments(expiration_time=20 * MINUTE)
     def usage_report(self):
         """

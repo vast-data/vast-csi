@@ -21,6 +21,7 @@ package extensions
 
 import (
 	"context"
+	"errors"
 
 	vastv1alpha1 "github.com/vast-data/vast-csi/extensions-controller/api/v1alpha1"
 	"github.com/vast-data/vast-csi/extensions-controller/internal/common/cosi"
@@ -273,6 +274,46 @@ func (s *Service) ResolveCOSIBucketAuth(
 		SecretName:      secretName,
 		SecretNamespace: secretNamespace,
 	})
+}
+
+// ClearCOSIBucketFinalizer strips stock COSI protection finalizers from the
+// Bucket after DriverDeleteBucket has cleaned the backend. Idempotent: missing
+// Bucket or already-cleared finalizers are success. Refuses to strip a live
+// Bucket (no DeletionTimestamp) so a delete retry cannot unprotect a recreated
+// claim that reused the same bucket_id.
+func (s *Service) ClearCOSIBucketFinalizer(
+	ctx context.Context,
+	req *extensionsv1.ClearCOSIBucketFinalizerRequest,
+) (*extensionsv1.ClearCOSIBucketFinalizerResponse, error) {
+	if req.BucketId == "" {
+		return nil, status.Error(codes.InvalidArgument, "bucket_id must not be empty")
+	}
+
+	log := s.rainbow.For("cosiBucketFinalizer", req.BucketId)
+
+	bucket, err := s.k8sClient.FindCOSIBucketByID(ctx, req.BucketId)
+	if err != nil {
+		if errors.Is(err, k8s_client.ErrCOSIBucketNotFound) {
+			log.Debug("Bucket already gone; nothing to clear")
+			return &extensionsv1.ClearCOSIBucketFinalizerResponse{}, nil
+		}
+		return nil, status.Errorf(codes.Internal, "lookup Bucket for %q: %v", req.BucketId, err)
+	}
+
+	if bucket.GetDeletionTimestamp().IsZero() {
+		log.Info("skip clear: Bucket is not Terminating",
+			zap.String("bucket", bucket.Name))
+		return &extensionsv1.ClearCOSIBucketFinalizerResponse{}, nil
+	}
+
+	if err := s.k8sClient.RemoveFinalizers(ctx, bucket, cosi.BucketStockDeleteFinalizers...); err != nil {
+		return nil, status.Errorf(codes.Internal,
+			"remove protection finalizers from Bucket %s: %v", bucket.Name, err)
+	}
+
+	log.Debug("cleared COSI Bucket protection finalizers",
+		zap.String("bucket", bucket.Name))
+	return &extensionsv1.ClearCOSIBucketFinalizerResponse{}, nil
 }
 
 // failoverTypeToProto converts the CR FailoverAction to the corresponding

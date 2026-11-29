@@ -1,8 +1,8 @@
 import json
 from itertools import chain
 
-from easypy.caching import cached_property
-from easypy.collections import iterable, listify
+from functools import cached_property
+from vast_csi.common.iterables import iterable, listify
 
 from vast_csi.csi_types import AccessModeType as access_modes
 from vast_csi.exceptions import CapValidationError
@@ -119,9 +119,10 @@ class Capabilities:
         """
         Cached property that checks if all capabilities are in read-only mode.
         Returns:
-            bool: True if all capabilities are read-only, otherwise False.
+            bool: True if there is at least one capability and all are read-only.
+                  Empty capability sets are not read-only (avoid all([]) == True).
         """
-        return all(c.ro_mode for c in self)
+        return bool(self.capabilities) and all(c.ro_mode for c in self)
 
     @cached_property
     def rw_mode(self):

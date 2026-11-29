@@ -2,6 +2,7 @@ package cosi
 
 import (
 	"context"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -63,6 +64,65 @@ func DeleteOwnedFlatPair(ctx context.Context, c client.Client, ba *objectstorage
 	return nil
 }
 
+// DeleteCredentialsSecret strips the stock sidecar secret-protection finalizer
+// (conflict-retried) then Deletes. NotFound is success. Does not ClearFinalizers —
+// we only remove the one finalizer the sidecar owns.
+func DeleteCredentialsSecret(ctx context.Context, k *k8s_client.K8sClient, sec *corev1.Secret) error {
+	if sec == nil {
+		return nil
+	}
+	if err := k.RemoveFinalizer(ctx, sec, SecretProtectionFinalizer); err != nil {
+		return err
+	}
+	if err := k.Client().Delete(ctx, sec); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// DeleteOrphanFlatSiblings deletes flattener-owned *-flat Secret/ConfigMap for
+// credName (must carry LabelBucketAccessUID). Name-only collisions are ignored.
+// NotFound OK. Caller must ensure no BucketAccess still references credName.
+func DeleteOrphanFlatSiblings(ctx context.Context, c client.Client, namespace, credName string) error {
+	flat := FlatName(credName)
+	if err := deleteLabeledFlatObject(ctx, c, &corev1.Secret{}, namespace, flat); err != nil {
+		return err
+	}
+	return deleteLabeledFlatObject(ctx, c, &corev1.ConfigMap{}, namespace, flat)
+}
+
+func deleteLabeledFlatObject(ctx context.Context, c client.Client, obj client.Object, namespace, name string) error {
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+	if err := c.Get(ctx, key, obj); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if obj.GetLabels()[LabelBucketAccessUID] == "" {
+		return nil
+	}
+	if err := c.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// IsCredentialsSecretCandidate is true for stock COSI credentials Secrets
+// (BucketInfo data and/or secret-protection finalizer), excluding flattener *-flat.
+func IsCredentialsSecretCandidate(sec *corev1.Secret) bool {
+	if sec == nil || strings.HasSuffix(sec.Name, "-flat") {
+		return false
+	}
+	for _, f := range sec.Finalizers {
+		if f == SecretProtectionFinalizer {
+			return true
+		}
+	}
+	_, has := sec.Data[BucketInfoKey]
+	return has
+}
+
 // PokeSidecarRegrant forces objectstorage-sidecar to re-Grant: discard the
 // credentials bundle (owned *-flat + credentials Secret), then clear BA grant
 // status. Credentials Secret and flattener-owned *-flat siblings are one unit.
@@ -75,15 +135,8 @@ func PokeSidecarRegrant(ctx context.Context, k *k8s_client.K8sClient, ba *object
 	if err := DeleteOwnedFlatPair(ctx, c, ba, ""); err != nil {
 		return err
 	}
-	if sec != nil {
-		// Sidecar owns secret-protection; strip that one finalizer (conflict-retried)
-		// then Delete. Do not ClearFinalizers — we do not own Secret lifecycle.
-		if err := k.RemoveFinalizer(ctx, sec, SecretProtectionFinalizer); err != nil {
-			return err
-		}
-		if err := c.Delete(ctx, sec); err != nil && !apierrors.IsNotFound(err) {
-			return err
-		}
+	if err := DeleteCredentialsSecret(ctx, k, sec); err != nil {
+		return err
 	}
 	if !ba.Status.AccessGranted && ba.Status.AccountID == "" {
 		return nil

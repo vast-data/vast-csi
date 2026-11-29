@@ -56,7 +56,7 @@ E2E_COSI := tests/e2e/test_suites/test_cosi.py
 # does not fail with "No rule to make target".
 ENDPOINT_TARGETS := e2e e2e-nfs e2e-nfs-stress e2e-nfs-load e2e-mtls e2e-block \
 	e2e-block-stress e2e-cosi cert-nfs cert-block cert-kubevirt
-ARG_TARGETS := unit $(ENDPOINT_TARGETS)
+ARG_TARGETS := unit unit-ci unit-cov $(ENDPOINT_TARGETS)
 
 ifneq ($(filter $(CURRENT_TARGET),$(ARG_TARGETS)),)
   runargs := $(wordlist 2, $(words $(MAKECMDGOALS)), $(MAKECMDGOALS))
@@ -78,14 +78,22 @@ define need_endpoint
 	fi
 endef
 
-.PHONY: help unit e2e e2e-nfs e2e-nfs-stress e2e-nfs-load e2e-mtls e2e-block \
+.PHONY: help unit unit-ci unit-cov e2e e2e-nfs e2e-nfs-stress e2e-nfs-load e2e-mtls e2e-block \
 	e2e-block-stress e2e-cosi cert-nfs cert-block cert-kubevirt
 
 help: ## Show this help
 	@echo "vast-csi tests"
 	@echo
+	@echo "Preferred one-shot runner (venv + kube + clean + make):"
+	@echo "  ./vcsi -R vastdata@l6011:vast-csi -t"
+	@echo "  ./vcsi -t --endpoint <vast_endpoint>"
+	@echo "  ./vcsi -t unit"
+	@echo "  ./vcsi -t unit-ci"
+	@echo
 	@echo "Unit tests (no cluster / VAST required):"
 	@echo "  make unit"
+	@echo "  make unit-ci   # same flags as CI docker run IMAGE test"
+	@echo "  make unit-cov"
 	@echo
 	@echo "e2e and certification require a VAST management endpoint."
 	@echo "Each e2e target runs exactly one suite; 'e2e' runs the three functional ones:"
@@ -113,8 +121,18 @@ help: ## Show this help
 # Unit
 # -----------------------------------------------------------------------------
 
+COV_ARGS := --cov=vast_csi --cov-report=term-missing --cov-report=html:htmlcov --cov-report=xml:coverage.xml
+# Keep in sync with vast_csi.__main__._test (CI: docker run $IMAGE_TAG test).
+UNIT_CI_ARGS := -x -s -v --maxfail=5 --disable-warnings -m 'not host_only'
+
 unit: ## Run Python unit tests (no VAST endpoint)
 	$(PYTEST) tests/unit -m 'not host_only' $(EXTRA_ARGS)
+
+unit-ci: ## Unit tests with CI image entrypoint flags (docker run IMAGE test)
+	$(PYTEST) tests/unit $(UNIT_CI_ARGS) $(EXTRA_ARGS)
+
+unit-cov: ## Run unit tests with coverage (term + htmlcov/ + coverage.xml)
+	$(PYTEST) tests/unit -m 'not host_only' $(COV_ARGS) $(EXTRA_ARGS)
 
 # -----------------------------------------------------------------------------
 # e2e (pytest against a live Kubernetes cluster + VAST)

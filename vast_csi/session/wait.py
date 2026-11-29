@@ -9,9 +9,9 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from easypy.bunch import bunchify
-from easypy.sync import wait
-from easypy.resilience import resilient as easypy_resilient
+from vast_csi.common.bunch import bunchify
+from vast_csi.common.timing import wait
+from vast_csi.common.resilience import resilient
 from urllib3.exceptions import MaxRetryError, ReadTimeoutError, TimeoutError
 from requests.exceptions import ConnectionError
 
@@ -92,7 +92,7 @@ def vtask_poll_sleep(
     attempt: int = 1,
 ) -> float | tuple[float, float]:
     """
-    easypy ``wait`` sleep spec: exponential backoff from *first* to *max*, with
+    ``wait`` sleep spec: exponential backoff from *first* to *max*, with
     per-task-key jitter on the initial interval.
 
     *attempt* > 1 adds extra delay on the first poll (Kubernetes re-tries).
@@ -169,7 +169,7 @@ def wait_task(
         raise TaskFailed(task=task, name=task.name, id=task.id, reason="timeout")
 
     if start_timeout:
-        is_task_started = easypy_resilient.debug(
+        is_task_started = resilient(
             acceptable=(
                 MaxRetryError,
                 ReadTimeoutError,

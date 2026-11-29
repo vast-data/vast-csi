@@ -4,7 +4,6 @@ import requests
 import base64
 import os
 import pickle
-import ssl
 from contextlib import ExitStack
 from plumbum import local
 from io import BytesIO
@@ -12,42 +11,14 @@ from unittest.mock import patch, PropertyMock, MagicMock
 from vast_csi.plugins.nfs import CsiController
 from requests import Response
 from vast_csi.session import apiver, get_vms_session, VmsSession, VastResource, instantiate_session_from_secret
-from vast_csi.session.base import PinnedSSLContextAdapter, build_ssl_context
 from vast_csi.configuration import Config
 from vast_csi.exceptions import OperationNotSupported, ApiError, LookupFieldError
-from easypy.semver import SemVer
-from easypy.resilience import _Retry
-from easypy.bunch import Bunch
+from vast_csi.common.semver import SemVer
+from vast_csi.common.resilience import Retry
+from vast_csi.common.bunch import Bunch
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-
-def test_build_ssl_context_without_verification():
-    context = build_ssl_context(False)
-
-    assert context.check_hostname is False
-    assert context.verify_mode == ssl.CERT_NONE
-
-
-@pytest.mark.parametrize("verify_mode", [ssl.CERT_NONE, ssl.CERT_REQUIRED])
-def test_pinned_ssl_context_controls_pool_verification(verify_mode):
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    if verify_mode == ssl.CERT_NONE:
-        context.check_hostname = False
-        context.verify_mode = verify_mode
-
-    adapter = PinnedSSLContextAdapter(context)
-    request = requests.Request("GET", "https://vms.example.com").prepare()
-
-    _, pool_kwargs = adapter.build_connection_pool_key_attributes(
-        request, verify=False
-    )
-
-    assert pool_kwargs["ssl_context"] is context
-    assert pool_kwargs["cert_reqs"] == verify_mode
-    assert "ca_certs" not in pool_kwargs
-    assert "ca_cert_dir" not in pool_kwargs
 
 
 def encrypt_legacy_meta(obj, salt: str) -> str:
@@ -305,6 +276,7 @@ def test_refresh_auth_token_success(mock_request, monkeypatch, mock_credentials)
     monkeypatch.setattr(Config, "vms_credentials_store", mock_credentials)
 
     session = get_vms_session()
+    session.headers["authorization"] = ""
     with patch.object(session, "plugins", MagicMock()):
         session.refresh_auth_token()
         assert session.headers["authorization"] == "Bearer test_token"
@@ -322,7 +294,7 @@ def test_refresh_auth_token_failure(mock_request, monkeypatch, mock_credentials)
     session.headers['authorization'] = 'Bearer #'
     # With the mock, ConnectionError bubbles up before being caught and wrapped in ApiError
     with pytest.raises(ConnectionError):
-        session.refresh_auth_token()
+        session.refresh_auth_token(stale="Bearer #")
 
 
 @patch("requests.Session.request")
@@ -352,7 +324,7 @@ def test_request_success(mock_request, monkeypatch, mock_credentials):
     # Assert the request was called with the expected parameters
     mock_request.assert_called_once_with(
         "GET", "https://mock.test.com/api/v1/test_method/",
-        verify=False, params={"foo": "bar"}, timeout=30
+        verify=True, params={"foo": "bar"}, timeout=30
     )
     mock_response.json.assert_called_once()
 
@@ -409,7 +381,7 @@ def test_refresh_token_retries(monkeypatch, vms_session):
 
     with patch("requests.Session.request", new=lambda *a, **k: resp):
 
-        with pytest.raises(_Retry):
+        with pytest.raises(Retry):
             vms_session.request("POST", "test_method", foo="bar")
 
 
@@ -1183,13 +1155,13 @@ class TestVmsSessionInitFromGlobalSecretSuite:
 
         session = VmsSession.create(
             config=config, username=None, password=None, token="xxx", tenant=None,
-            endpoint="https://from-secret", ssl_cert=None, cluster_name=None,
+            endpoint="from-secret.example.com", ssl_cert=None, cluster_name=None,
         )
 
         assert session.username is None
         assert session.password is None
         assert session.token == "xxx"
-        assert session.endpoint == "https://from-secret"
+        assert session.endpoint == "from-secret.example.com"
 
     def test_global_store_ignored_when_username_provided(self, config, tmpdir):
         tmpdir = local.path(tmpdir)
@@ -1201,13 +1173,13 @@ class TestVmsSessionInitFromGlobalSecretSuite:
 
         session = VmsSession.create(
             config=config, username="admin", password="admin", token=None, tenant=None,
-            endpoint="https://from-secret", ssl_cert=None, cluster_name=None,
+            endpoint="from-secret.example.com", ssl_cert=None, cluster_name=None,
         )
 
         assert session.username == "admin"
         assert session.password == "admin"
         assert session.token is None
-        assert session.endpoint == "https://from-secret"
+        assert session.endpoint == "from-secret.example.com"
 
 class TestVmsSessionInitFromArgumentsSuite:
     """
@@ -1306,6 +1278,8 @@ class TestVmsSessionInitFromClustersSuite:
         assert vms_session.username == "user1"
         assert vms_session.password == "111111"
         assert vms_session.endpoint == "clstr1.example.com"
+        # Mounted clusters file is chart-global origin (EV strict trust rejects it).
+        assert vms_session.from_global_secret is True
 
     def test_instantiate_from_token(self, config, tmpdir):
         """Test successful instantiation from cluster credentials with token."""

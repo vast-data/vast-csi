@@ -8,28 +8,27 @@ import (
 	"sync"
 	"time"
 
+	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
 	objectstoragev1alpha1 "sigs.k8s.io/container-object-storage-interface/client/apis/objectstorage/v1alpha1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/vast-data/vast-csi/extensions-controller/internal/common/cosi"
+	"github.com/vast-data/vast-csi/extensions-controller/internal/common/events"
+	"github.com/vast-data/vast-csi/extensions-controller/internal/common/k8s_client"
 )
 
 const (
-	credentialsSecretNameIndex = "spec.credentialsSecretName"
-	requeueAfter               = 15 * time.Second
+	requeueAfter = 15 * time.Second
 
 	eventReasonFlattenError  = "FlattenError"
 	eventReasonForeignClash  = "FlattenForeignClash"
@@ -46,8 +45,9 @@ var errForeignFlat = errors.New("foreign flat object")
 // CredentialsFlattenerReconciler flattens COSI BucketInfo Secrets into Rook-style env vars.
 type CredentialsFlattenerReconciler struct {
 	client.Client
+	K8s      *k8s_client.K8sClient
 	Scheme   *runtime.Scheme
-	Recorder record.EventRecorder
+	Events   *events.EventReporter
 
 	// eventOnce dedupes Warning/Normal Events that would otherwise fire on every
 	// 15s requeue (missing Secret, bad JSON, foreign clash). Key = ns/name,
@@ -66,10 +66,8 @@ type CredentialsFlattenerReconciler struct {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 
 func (r *CredentialsFlattenerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
-
-	ba := &objectstoragev1alpha1.BucketAccess{}
-	if err := r.Get(ctx, req.NamespacedName, ba); err != nil {
+	ba, err := r.K8s.GetBucketAccess(ctx, req.Name, req.Namespace)
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
@@ -86,7 +84,7 @@ func (r *CredentialsFlattenerReconciler) Reconcile(ctx context.Context, req ctrl
 
 	credName := ba.Spec.CredentialsSecretName
 	if credName == "" {
-		r.eventDeduped(ba, corev1.EventTypeWarning, eventReasonFlattenError, "credentialsSecretName is empty")
+		r.eventDeduped(ctx, ba, events.EventTypeWarning, eventReasonFlattenError, "credentialsSecretName is empty")
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	flatName := cosi.FlatName(credName)
@@ -96,12 +94,11 @@ func (r *CredentialsFlattenerReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, err
 	}
 
-	src := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ba.Namespace, Name: credName}, src); err != nil {
+	src, err := r.K8s.GetSecret(ctx, credName, ba.Namespace)
+	if err != nil {
 		if apierrors.IsNotFound(err) {
-			logger.Info("source credentials Secret missing; requeue", "secret", credName)
 			// Deduped: without this we Event every 15s while waiting for COSI sidecar.
-			r.eventDeduped(ba, corev1.EventTypeNormal, eventReasonMissingSecret, fmt.Sprintf("waiting for Secret %q", credName))
+			r.eventDeduped(ctx, ba, events.EventTypeNormal, eventReasonMissingSecret, fmt.Sprintf("waiting for Secret %q", credName))
 			return ctrl.Result{RequeueAfter: requeueAfter}, nil
 		}
 		return ctrl.Result{}, err
@@ -109,14 +106,13 @@ func (r *CredentialsFlattenerReconciler) Reconcile(ctx context.Context, req ctrl
 
 	raw, ok := src.Data[cosi.BucketInfoKey]
 	if !ok {
-		r.eventDeduped(ba, corev1.EventTypeWarning, eventReasonFlattenError, "Secret missing BucketInfo key")
+		r.eventDeduped(ctx, ba, events.EventTypeWarning, eventReasonFlattenError, "Secret missing BucketInfo key")
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 	data, err := cosi.ParseBucketInfo(raw)
 	if err != nil {
-		logger.Error(err, "BucketInfo parse failed; keeping last-good -flat if any")
-		// Deduped: bad JSON can sit for a long time; Event once, then log-only via logger above on repeats.
-		r.eventDeduped(ba, corev1.EventTypeWarning, eventReasonFlattenError, err.Error())
+		// Deduped: bad JSON can sit for a long time; Event once via EventReporter.
+		r.eventDeduped(ctx, ba, events.EventTypeWarning, eventReasonFlattenError, err.Error())
 		// Keep last-good owned -flat untouched.
 		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
@@ -125,7 +121,7 @@ func (r *CredentialsFlattenerReconciler) Reconcile(ctx context.Context, req ctrl
 		if errors.Is(err, errForeignFlat) {
 			// Must RequeueAfter: foreign *-flat is not credentialsSecretName, so the
 			// Secret→BA watch never fires when the foreign object is later deleted.
-			return r.reconcileForeignClash(ba, flatName), nil
+			return r.reconcileForeignClash(ctx, ba, flatName), nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -135,14 +131,14 @@ func (r *CredentialsFlattenerReconciler) Reconcile(ctx context.Context, req ctrl
 	return ctrl.Result{}, nil
 }
 
-func (r *CredentialsFlattenerReconciler) event(ba *objectstoragev1alpha1.BucketAccess, eventType, reason, msg string) {
-	if r.Recorder != nil {
-		r.Recorder.Event(ba, eventType, reason, msg)
+func (r *CredentialsFlattenerReconciler) event(ctx context.Context, ba *objectstoragev1alpha1.BucketAccess, eventType, reason, msg string) {
+	if r.Events != nil {
+		r.Events.For(ctx, ba).Event(eventType, reason, msg)
 	}
 }
 
 // eventDeduped emits an Event only when reason+msg changed since the last emit for this BA.
-func (r *CredentialsFlattenerReconciler) eventDeduped(ba *objectstoragev1alpha1.BucketAccess, eventType, reason, msg string) {
+func (r *CredentialsFlattenerReconciler) eventDeduped(ctx context.Context, ba *objectstoragev1alpha1.BucketAccess, eventType, reason, msg string) {
 	key := types.NamespacedName{Namespace: ba.Namespace, Name: ba.Name}
 	stamp := reason + "|" + msg
 
@@ -157,7 +153,7 @@ func (r *CredentialsFlattenerReconciler) eventDeduped(ba *objectstoragev1alpha1.
 	r.eventOnce[key] = stamp
 	r.eventOnceMu.Unlock()
 
-	r.event(ba, eventType, reason, msg)
+	r.event(ctx, ba, eventType, reason, msg)
 }
 
 func (r *CredentialsFlattenerReconciler) clearEventOnce(ba *objectstoragev1alpha1.BucketAccess) {
@@ -167,8 +163,8 @@ func (r *CredentialsFlattenerReconciler) clearEventOnce(ba *objectstoragev1alpha
 	r.eventOnceMu.Unlock()
 }
 
-func (r *CredentialsFlattenerReconciler) reconcileForeignClash(ba *objectstoragev1alpha1.BucketAccess, flatName string) ctrl.Result {
-	r.eventDeduped(ba, corev1.EventTypeWarning, eventReasonForeignClash,
+func (r *CredentialsFlattenerReconciler) reconcileForeignClash(ctx context.Context, ba *objectstoragev1alpha1.BucketAccess, flatName string) ctrl.Result {
+	r.eventDeduped(ctx, ba, events.EventTypeWarning, eventReasonForeignClash,
 		fmt.Sprintf("%q already exists and is not owned by this BucketAccess", flatName))
 	return ctrl.Result{RequeueAfter: requeueAfter}
 }
@@ -190,8 +186,8 @@ func (r *CredentialsFlattenerReconciler) ensureFlatPair(ctx context.Context, ba 
 }
 
 func (r *CredentialsFlattenerReconciler) rollbackFlatSecret(ctx context.Context, ba *objectstoragev1alpha1.BucketAccess, flatName string) error {
-	sec := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: ba.Namespace, Name: flatName}, sec); err != nil {
+	sec, err := r.K8s.GetSecret(ctx, flatName, ba.Namespace)
+	if err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -260,49 +256,18 @@ func setFlatOwner(ba *objectstoragev1alpha1.BucketAccess, obj client.Object, sch
 }
 
 // SetupCredentialsFlattenerController registers the COSI credentials flattener (BucketAccess → *-flat).
-func SetupCredentialsFlattenerController(mgr ctrl.Manager) error {
+// Requires COSICredentialsSecretNameIndex (RegisterCOSIIndexes).
+func SetupCredentialsFlattenerController(mgr ctrl.Manager, k8s *k8s_client.K8sClient, logger *zap.Logger) error {
+	reporter, err := events.NewEventReporterForManager(mgr, logger, credentialsFlattenerControllerName)
+	if err != nil {
+		return fmt.Errorf("event reporter: %w", err)
+	}
 	r := &CredentialsFlattenerReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Recorder: mgr.GetEventRecorderFor(credentialsFlattenerControllerName),
+		Client: k8s.Client(),
+		K8s:    k8s,
+		Scheme: mgr.GetScheme(),
+		Events: reporter,
 	}
-
-	if err := mgr.GetFieldIndexer().IndexField(
-		context.Background(),
-		&objectstoragev1alpha1.BucketAccess{},
-		credentialsSecretNameIndex,
-		func(obj client.Object) []string {
-			ba := obj.(*objectstoragev1alpha1.BucketAccess)
-			if ba.Spec.CredentialsSecretName == "" {
-				return nil
-			}
-			return []string{ba.Spec.CredentialsSecretName}
-		},
-	); err != nil {
-		return err
-	}
-
-	mapSecretToBA := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-		var list objectstoragev1alpha1.BucketAccessList
-		if err := r.List(ctx, &list,
-			client.InNamespace(obj.GetNamespace()),
-			client.MatchingFields{credentialsSecretNameIndex: obj.GetName()},
-		); err != nil {
-			log.FromContext(ctx).Error(err, "list BucketAccess for Secret enqueue failed",
-				"secret", obj.GetName(), "namespace", obj.GetNamespace())
-			return nil
-		}
-		reqs := make([]reconcile.Request, 0, len(list.Items))
-		for i := range list.Items {
-			reqs = append(reqs, reconcile.Request{
-				NamespacedName: types.NamespacedName{
-					Namespace: list.Items[i].Namespace,
-					Name:      list.Items[i].Name,
-				},
-			})
-		}
-		return reqs
-	})
 
 	// Skip *-flat Secrets on the secondary watch: those are our outputs (Owns already
 	// enqueues their BA). Without this, every flat update wakes mapFn for no benefit
@@ -315,7 +280,8 @@ func SetupCredentialsFlattenerController(mgr ctrl.Manager) error {
 		For(&objectstoragev1alpha1.BucketAccess{}).
 		Owns(&corev1.Secret{}).
 		Owns(&corev1.ConfigMap{}).
-		Watches(&corev1.Secret{}, mapSecretToBA, builder.WithPredicates(ignoreFlatSecrets), builder.OnlyMetadata).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(enqueueBucketAccessesForCredentialsSecret(r.Client)),
+			builder.WithPredicates(ignoreFlatSecrets), builder.OnlyMetadata).
 		Named(credentialsFlattenerControllerName).
 		Complete(r)
 }

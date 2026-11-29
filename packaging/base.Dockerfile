@@ -1,9 +1,39 @@
-FROM registry.access.redhat.com/ubi10/ubi-minimal:10.0
+# Pin tlshd from upstream ktls-utils (no suitable CS10 1.5 RPM). Build in a
+# CentOS Stream stage, then copy the binary into the UBI runtime image — keeps
+# the final image UBI-based and avoids mixing Stream build deps into UBI.
+ARG KTLS_UTILS_VERSION=1.5.0
+ARG UBI_IMAGE=registry.access.redhat.com/ubi10/ubi-minimal:10.0
+ARG KTLS_BUILDER_IMAGE=quay.io/centos/centos:stream10
+
+FROM ${KTLS_BUILDER_IMAGE} AS ktls-builder
+ARG KTLS_UTILS_VERSION
+# libyaml-devel lives in CRB on Stream 10.
+RUN dnf install -y dnf-plugins-core \
+    && dnf config-manager --set-enabled crb \
+    && dnf install -y \
+         gcc make curl tar gzip \
+         gnutls-devel keyutils-libs-devel glib2-devel libnl3-devel libyaml-devel \
+         autoconf automake libtool pkgconf-pkg-config \
+    && curl -fsSL -o /tmp/ktls-utils.tar.gz \
+         "https://github.com/oracle/ktls-utils/releases/download/ktls-utils-${KTLS_UTILS_VERSION}/ktls-utils-${KTLS_UTILS_VERSION}.tar.gz" \
+    && mkdir -p /tmp/ktls-utils-src \
+    && tar -xzf /tmp/ktls-utils.tar.gz -C /tmp/ktls-utils-src --strip-components=1 \
+    && cd /tmp/ktls-utils-src \
+    && ./configure --prefix=/usr --sysconfdir=/etc --without-dane \
+    && make -j"$(nproc)" \
+    && make install \
+    && /usr/sbin/tlshd --version \
+    && dnf clean all
+
+FROM ${UBI_IMAGE}
 
 WORKDIR /root
 
 # Security-related RPMs (keep in sync with Trivy reports on the built image)
+# ca-certificates: force RH fix for distrusted eMudhra roots (CVE-2026-114406);
+# pinned ubi10/ubi-minimal:10.0 alone may still ship the old bundle.
 ARG SECURITY_RPMS=\
+ca-certificates \
 glib2 glibc glibc-common glibc-minimal-langpack \
 krb5-libs \
 libcap \
@@ -26,22 +56,19 @@ RUN microdnf upgrade -y \
     && microdnf update -y ${SECURITY_RPMS} \
     && microdnf clean all
 
-# nfs-utils / ktls-utils / e2fsprogs / xfsprogs are not in default UBI10 repos — pull from
+# nfs-utils / e2fsprogs / xfsprogs are not in default UBI10 repos — pull from
 # CentOS Stream 10 only for those packages (repos disabled afterward).
-RUN echo "[centos-stream]" > /etc/yum.repos.d/centos-stream.repo \
-    && echo "name=CentOS Stream 10 - BaseOS" >> /etc/yum.repos.d/centos-stream.repo \
-    && echo "baseurl=https://mirror.stream.centos.org/10-stream/BaseOS/\$basearch/os/" >> /etc/yum.repos.d/centos-stream.repo \
-    && echo "enabled=1" >> /etc/yum.repos.d/centos-stream.repo \
-    && echo "gpgcheck=0" >> /etc/yum.repos.d/centos-stream.repo \
-    && echo "[centos-stream-appstream]" > /etc/yum.repos.d/centos-stream-appstream.repo \
-    && echo "name=CentOS Stream 10 - AppStream" >> /etc/yum.repos.d/centos-stream-appstream.repo \
-    && echo "baseurl=https://mirror.stream.centos.org/10-stream/AppStream/\$basearch/os/" >> /etc/yum.repos.d/centos-stream-appstream.repo \
-    && echo "enabled=1" >> /etc/yum.repos.d/centos-stream-appstream.repo \
-    && echo "gpgcheck=0" >> /etc/yum.repos.d/centos-stream-appstream.repo \
-    && microdnf install -y nfs-utils rpcbind ktls-utils e2fsprogs xfsprogs \
-    && sed -i 's/^enabled=1/enabled=0/' /etc/yum.repos.d/centos-stream.repo \
-         /etc/yum.repos.d/centos-stream-appstream.repo \
+# Do not install distro ktls-utils; pinned tlshd comes from ktls-builder.
+COPY packaging/centos-stream10.repo /etc/yum.repos.d/centos-stream10.repo
+RUN microdnf install -y nfs-utils rpcbind e2fsprogs xfsprogs \
+         keyutils-libs libnl3 libyaml \
+    && sed -i 's/^enabled=1/enabled=0/' /etc/yum.repos.d/centos-stream10.repo \
     && microdnf clean all
+
+COPY --from=ktls-builder /usr/sbin/tlshd /usr/sbin/tlshd
+# 1.5.0 installs /etc/tlshd/config; also seed legacy /etc/tlshd.conf (chart/hostPath).
+COPY --from=ktls-builder /etc/tlshd/config /etc/tlshd/config
+COPY --from=ktls-builder /etc/tlshd/config /etc/tlshd.conf
 
 COPY pyproject.toml poetry.lock* ./
 # Required Licenses

@@ -1,0 +1,284 @@
+#!/bin/bash
+# Sync this repo to a remote host:dir, then run a command (default: bash).
+# Used by ./vcsi -R. Prefer rsync; fall back to git push if rsync fails.
+
+set -e
+set -o pipefail
+
+NC='\033[0m'
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+BLUE='\033[0;34m'
+
+IS_OSX=$([[ "${OSTYPE::6}" == "darwin"* ]] && echo true || echo false)
+if $IS_OSX; then
+  DATE_PARAM="+%Y-%m-%dT%H:%M:%S"
+  get_last_modified() {
+    stat -f "%Sm" -t "%s" "$1" 2>/dev/null || echo 0
+  }
+else
+  DATE_PARAM="-Iseconds"
+  get_last_modified() {
+    stat -c "%Y" "$1" 2>/dev/null || echo 0
+  }
+fi
+
+# Match ./vcsi style when VCSI_STYLE=1.
+if [[ -n "${VCSI_STYLE:-}" ]]; then
+  if [[ -t 1 ]]; then
+    _B="$BLUE" _G="$GREEN" _R="$RED" _N="$NC"
+  else
+    _B="" _G="" _R="" _N=""
+  fi
+  info() { echo -e "${_B}$*${_N}"; }
+  ok()   { echo -e "${_G}$*${_N}"; }
+  log()  { info "$@"; }
+  err()  { echo -e "${_R}$*${_N}" >&2; }
+else
+  log()  { echo -e "\033[93m$(date "$DATE_PARAM") >> $*${NC}" 1>&2; }
+  err()  { echo -e "\033[91m$(date "$DATE_PARAM") >> $*${NC}" 1>&2; }
+  info() { echo -e "\033[94m$(date "$DATE_PARAM") >> $*${NC}" 1>&2; }
+  ok()   { info "$@"; }
+fi
+
+REPO=$(git rev-parse --show-toplevel)
+LAST_UPDATED_MARKER=$REPO/.git/last_updated
+
+help() {
+  log "Sync the repo in the current dir to a target remote directory"
+  log "Usage:     sync-and-ssh [user@]host:path [command...]"
+  log "           sync-and-ssh vastdata@l6011:vast-csi ./vcsi -t"
+  log ""
+  log "Options:"
+  log "  --use-git    Force git-based sync"
+  log "  --use-rsync  Force rsync-based sync (default)"
+  echo
+  exit 2
+}
+
+USE_GIT=false
+USE_RSYNC=true
+
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --use-git)
+      USE_GIT=true
+      USE_RSYNC=false
+      shift
+      ;;
+    --use-rsync)
+      USE_RSYNC=true
+      USE_GIT=false
+      shift
+      ;;
+    --help|-h)
+      help
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [[ $# -lt 1 ]]; then
+  help
+fi
+
+TARGET=$1
+shift
+
+DIR=${TARGET#*:}
+HOST=${TARGET%:*}
+
+if [[ "$DIR" == "$HOST" || -z "$DIR" ]]; then
+  err "Must specify a target directory (host:path)"
+  echo
+  help
+fi
+
+USER=""
+if [[ "$HOST" == *"@"* ]]; then
+  USER="${HOST%%@*}"
+  HOST="${HOST#*@}"
+fi
+
+SSH_TARGET="${USER:+$USER@}$HOST"
+
+SSH_OPTS=(
+  -o "StrictHostKeyChecking=no"
+  -o "UserKnownHostsFile=/dev/null"
+  -o "ControlMaster=auto"
+  -o "ControlPath=~/.ssh/control-%r@%h:%p"
+  -o "ControlPersist=300"
+  -o "ServerAliveInterval=60"
+  -o "ServerAliveCountMax=3"
+  -o "Compression=yes"
+)
+if [[ -n "${VCSI_STYLE:-}" ]]; then
+  SSH_OPTS+=(-o "LogLevel=ERROR")
+fi
+
+prepare_remote_for_sync() {
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" bash -s "$DIR" <<'EOF'
+set +e
+DIR=$1
+if command -v sudo >/dev/null 2>&1; then
+  sudo chown -R "$(id -u):$(id -g)" "$DIR" 2>/dev/null
+fi
+mkdir -p "$DIR"
+EOF
+}
+
+sync_with_rsync() {
+  [[ -z "${VCSI_QUIET:-}" ]] && info "Syncing repository to remote..."
+  prepare_remote_for_sync
+
+  # Do NOT use --delete-excluded: excluded paths like .venv must stay on the
+  # remote across syncs (local Mac venv must not overwrite/delete lab Linux venv).
+  RSYNC_OPTS=(
+    -az
+    --delete
+    --exclude='.git'
+    --exclude='__pycache__'
+    --exclude='*.pyc'
+    --exclude='.pytest_cache'
+    --exclude='**/.pytest_cache'
+    --exclude='node_modules'
+    --exclude='build'
+    --exclude='dist'
+    --exclude='.venv'
+    --exclude='venv'
+    --exclude='.env.local'
+    --exclude='*.egg-info'
+    --exclude='.DS_Store'
+    --exclude='*.swp'
+    --exclude='*.swo'
+    --exclude='*~'
+    --exclude='kubeconfig.yaml'
+    --rsync-path="mkdir -p $DIR && rsync"
+  )
+
+  RSYNC_RSH="ssh $(printf '%q ' "${SSH_OPTS[@]}")"
+  RSYNC_TARGET="${SSH_TARGET}:${DIR}"
+
+  set +e
+  rsync "${RSYNC_OPTS[@]}" --rsh="$RSYNC_RSH" "$REPO/" "${RSYNC_TARGET}/" 2>&1 \
+    | grep -v "failed to set times\|Permission denied\|Operation not permitted\|cannot delete non-empty directory"
+  RSYNC_EXIT=${PIPESTATUS[0]}
+  set -e
+
+  if [ "$RSYNC_EXIT" -eq 23 ]; then
+    info "Rsync completed with minor permission warnings (exit code 23) — usually OK"
+    [[ -z "${VCSI_QUIET:-}" ]] && ok "Repository synced"
+    return 0
+  elif [ "$RSYNC_EXIT" -ne 0 ]; then
+    err "Rsync sync failed with exit code $RSYNC_EXIT"
+    return 1
+  fi
+
+  [[ -z "${VCSI_QUIET:-}" ]] && ok "Repository synced"
+  return 0
+}
+
+sync_with_git() {
+  [[ -z "${VCSI_QUIET:-}" ]] && info "Syncing repository to remote via git..."
+
+  if git rev-parse --is-shallow-repository 2>/dev/null | grep -q true; then
+    log "Repository is shallow, unshallowing before sync..."
+    git fetch --unshallow
+  fi
+
+  on_exit() {
+    git remote remove "$REMOTE" 2>/dev/null || true
+    if [[ -n "$STASH" ]]; then
+      git reset HEAD^ --hard --quiet
+      git stash apply --index --quiet "$STASH"
+    fi
+  }
+  trap on_exit EXIT
+
+  STASH=$(git stash create --quiet)
+  if [[ -n "$STASH" ]]; then
+    git commit --no-verify --quiet -am "WIP: sync-and-ssh ($(hostname):$(pwd) -> $TARGET)"
+  fi
+
+  BRANCH=from-$(hostname)
+  REMOTE=${TARGET%%:*}
+  LAST_UPDATED=$(get_last_modified "$LAST_UPDATED_MARKER")
+
+  git remote remove "$REMOTE" 2>/dev/null || true
+  git remote add "$REMOTE" "$TARGET"
+
+  export GIT_SSH_COMMAND="ssh $(printf '%q ' "${SSH_OPTS[@]}")"
+
+  if ! git push -f "$TARGET" "HEAD:$BRANCH"; then
+    echo
+    err "Failed to sync via git."
+    err "Maybe you need to run configure-remote-repo first?"
+    err "Or reset uncommitted changes on the remote (ssh and 'git reset --hard')."
+    echo
+    on_exit
+    trap - EXIT
+    return 1
+  fi
+
+  on_exit
+  trap - EXIT
+
+  ssh "${SSH_OPTS[@]}" "$SSH_TARGET" \
+    "cd $DIR && touch -d \"\$(date -Is --date=@$LAST_UPDATED)\" .git/last_updated 2>/dev/null || true"
+
+  [[ -z "${VCSI_QUIET:-}" ]] && ok "Repository synced"
+  return 0
+}
+
+if $USE_RSYNC; then
+  if ! sync_with_rsync; then
+    err "Rsync sync failed, falling back to git..."
+    if ! sync_with_git; then
+      exit 1
+    fi
+    USE_GIT=true
+  fi
+else
+  if ! sync_with_git; then
+    exit 1
+  fi
+fi
+
+if [[ $# -gt 0 ]]; then
+  ARGS="$*"
+else
+  ARGS=bash
+fi
+
+ENV_EXPORTS=()
+for var in \
+  GITLAB_ACCESS_TOKEN DOCKER_REGISTRY KUBECONFIG \
+  VAST_ENDPOINT VAST_USERNAME VAST_PASSWORD VAST_TOKEN VAST_TENANT \
+  IMAGE_TAG CSI_IMAGE E2E_CHARTS E2E_KUBECTL \
+  VCSI_YES VCSI_SKIP_CLEAN
+do
+  if [[ -n "${!var:-}" ]]; then
+    ENV_EXPORTS+=("$var=${!var}")
+  fi
+done
+
+EXPORT_STR=""
+if [[ ${#ENV_EXPORTS[@]} -gt 0 ]]; then
+  EXPORT_STR=$(printf "export %q && " "${ENV_EXPORTS[@]}")
+  EXPORT_STR="${EXPORT_STR% && }"
+fi
+
+REMOTE_CMD="cd $(printf '%q' "$DIR")"
+if $USE_GIT; then
+  REMOTE_CMD="$REMOTE_CMD && git checkout -f from-$(hostname) 2>/dev/null || true"
+fi
+if [[ -n "$EXPORT_STR" ]]; then
+  REMOTE_CMD="$REMOTE_CMD && $EXPORT_STR"
+fi
+REMOTE_CMD="$REMOTE_CMD && $ARGS"
+
+SSH_TTY=()
+[[ -t 0 ]] && SSH_TTY=(-t)
+exec ssh "${SSH_OPTS[@]}" "${SSH_TTY[@]}" "$SSH_TARGET" "$REMOTE_CMD"
