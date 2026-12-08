@@ -12,7 +12,7 @@ ciPipe: null
 imagePullSecret: null
 
 # Operator manager image
-managerImage: docker.io/vastdataorg/csi@sha256:54faafaa09143deace727c2144e84e6d76e5683cc8746c31f3a1f7bcff1b4e85
+managerImage: docker.io/vastdataorg/csi@sha256:89b376e82b6c5fdd6f5e9bca7bd4c1b5476d449f06a27e782d53a9b5d2b5f77c
 # Operator proxy image
 proxyImage: quay.io/brancz/kube-rbac-proxy@sha256:a6075902738eaf1780390561ea998a53a056ef1d2b312bcbf0e2e81fec084b3c
 
@@ -24,7 +24,7 @@ operatorDocs: "https://support.vastdata.com/s/document-item?bundleId=vast-csi-dr
 
 overrides:
   csiVastPlugin:
-    repository: docker.io/vastdataorg/csi@sha256:311e7d9d53cf643241f06231405a5995f68c1c91a9dd9a7f982031b5642ea72b
+    repository: docker.io/vastdataorg/csi@sha256:d44317469ae348c7851ee155f573ef5bdc93e31d3a7afaa8fc14e95b4f442ad6
   csiAttacher:
     repository: registry.k8s.io/sig-storage/csi-attacher@sha256:d69cc72025f7c40dae112ff989e920a3331583497c8dfb1600c5ae0e37184a29
   csiNodeDriverRegistrar:
@@ -40,8 +40,8 @@ overrides:
   csiAddonsController:
     repository: quay.io/csiaddons/k8s-controller@sha256:412ed46f1f93a49aea6a6cb9c33e3bcb131f96bfe3d015314611c27282f472aa
   vastExtensionController:
-    # Multi-arch index digest for v2.7.4-extensions (amd64+arm64). Bundle builds override via EXTENSIONS_TAG.
-    repository: docker.io/vastdataorg/csi@sha256:a51a35dacc567eaa051078b66534231b3f9166a3430a6adf10e3e16a68a77e35
+    # Multi-arch index digest for v2.7.5-extensions (amd64+arm64). Bundle builds override via EXTENSIONS_TAG.
+    repository: docker.io/vastdataorg/csi@sha256:f255f66c6dac30149c18aca72ae30cee09cc5d6007351e2446e8a813f9442f1a
 
 # Disable if you don't have intention to use snapshots (Enabled by default)
 installSnapshotCRDS: true
