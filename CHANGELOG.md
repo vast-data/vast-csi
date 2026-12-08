@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Version 2.7.5
+* NFS: Fixed node transport metrics (`csi_node_nfs_xprt_*`) (OCTO-2150):
+  * Metrics were no longer collected after the plugin rename.
+  * Mounts by DNS name or with `remoteports` are now matched to their transports using the kernel-resolved server address.
+  * Per-destination gauges now combine all transports to a server (for example with `nconnect`) instead of showing only the last one.
+
 ## Version 2.7.4
 * COSI: after a successful `DriverDeleteBucket`, the driver asks extensions-manager to strip stock `bucket-protection` / `bucketaccess-bucket-protection` on the Terminating Bucket (`ClearCOSIBucketFinalizer`). Fixes Buckets stuck when objectstorage-sidecar hits a resourceVersion conflict then claim-not-found and never clears the finalizer. Clear failure fails the delete RPC so the sidecar retries; live Buckets are not stripped (VCSI-738)
 * Helm: `sslCert` / `sslCertsSecretName` with `verifySsl: false` no longer fails install; chart CA is not mounted or created (same ignore rule as credentials/SC `ssl_cert` from VCSI-724) (VCSI-730)

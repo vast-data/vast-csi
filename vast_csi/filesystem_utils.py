@@ -366,8 +366,11 @@ class MountInfo:
         return self.root
 
     @property
-    def server_ip(self):
-        """Return the server IP for NFS mounts (e.g. '172.21.112.4' from '172.21.112.4:/path')."""
+    def server_host(self):
+        """Return the server part of an NFS mount source ('[fd00::1]:/path' -> 'fd00::1')."""
+        if self.mount_source.startswith("["):
+            host, sep, _ = self.mount_source[1:].partition("]:")
+            return host if sep else None
         if ":" in self.mount_source:
             return self.mount_source.split(":", 1)[0]
         return None

@@ -89,6 +89,14 @@ class StorageClassBuilder(Builder):
         self._body["mountOptions"] = list(dict.fromkeys([*NFS_MOUNT_OPTIONS, *extra]))
         return self
 
+    def with_vip_pool_fqdn(self, fqdn: str, *, keep_vip_pool_name: bool = False) -> "StorageClassBuilder":
+        """Mount by DNS name. vip_pool_name and vip_pool_fqdn are mutually exclusive unless kept on purpose."""
+        params = self._body["parameters"]
+        params["vip_pool_fqdn"] = fqdn
+        if not keep_vip_pool_name:
+            params.pop("vip_pool_name", None)
+        return self
+
     def with_vip_pool_fqdn_random_prefix(self, enabled: bool) -> "StorageClassBuilder":
         self._body["parameters"]["vip_pool_fqdn_random_prefix"] = "true" if enabled else "false"
         return self

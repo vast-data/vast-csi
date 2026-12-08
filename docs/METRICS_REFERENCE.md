@@ -517,7 +517,17 @@ csi_node_nfs_xprt_unhealthy 1.0
 
 These metrics only appear when at least one transport exists for a destination. When all transports to a destination disappear, the metric is **completely removed** (not set to 0).
 
-**Important:** In these metrics, `destination` = **VIP (Virtual IP)** of the VAST cluster. Each VIP gets its own set of metrics to track the health and performance of connections to that specific storage endpoint.
+**Important:** In these metrics, `destination` = **VIP (Virtual IP)** of the VAST cluster — the resolved IP NFS clients connect to. Mounts by DNS name (or with VAST `remoteports=`) are matched using the kernel-resolved `addr=` / expanded remoteports addresses, not the mount-source hostname.
+
+Several transports can share one destination (for example with `nconnect=N`). Per-destination gauges **aggregate** those transports instead of reporting a single transport:
+
+| Gauge | Aggregation |
+|-------|-------------|
+| `csi_node_nfs_xprt_connected_state` | **1** only if **every** transport to the VIP is CONNECTED and BOUND |
+| `csi_node_nfs_xprt_congested_state` | **1** if **any** transport is CONGESTED or CWND_WAIT |
+| `csi_node_nfs_xprt_locked_state` | **1** if **any** transport is LOCKED |
+| `csi_node_nfs_xprt_pending_requests` | **Sum** of pending RPC requests across transports |
+| `csi_node_nfs_xprt_backlog_depth` | **Sum** of backlog depths across transports |
 
 **Common label for all per-destination metrics:**
 
@@ -525,31 +535,29 @@ These metrics only appear when at least one transport exists for a destination. 
 |-------|-------------|----------------|
 | `destination` | **VIP (Virtual IP)** - VAST cluster IP address | `192.168.1.10`, `10.0.0.5`, `2001:db8::1` |
 
-**Note:** The `destination` label represents the **VIP (Virtual IP)** of the VAST cluster. This is the IP address that NFS clients connect to for storage access. Each unique VIP will have its own set of per-destination metrics.
-
 ---
 
 #### `csi_node_nfs_xprt_connected_state`
 
 **Type:** Gauge  
-**Description:** Per-destination connected state (1 = connected, 0 = not connected).  
+**Description:** All transports to this destination are connected (CONNECTED and BOUND flags set).  
 **When you see it:** Only when at least one transport exists to this destination.
 
 **Example Metrics:**
 
 ```promql
-# Both VIPs are connected
+# Both VIPs are fully connected (every transport CONNECTED+BOUND)
 csi_node_nfs_xprt_connected_state{destination="192.168.1.10"} 1.0
 csi_node_nfs_xprt_connected_state{destination="192.168.1.20"} 1.0
 
-# One VIP is not connected (issue with 192.168.1.20)
+# One VIP is not fully connected (at least one transport missing CONNECTED+BOUND)
 csi_node_nfs_xprt_connected_state{destination="192.168.1.10"} 1.0
 csi_node_nfs_xprt_connected_state{destination="192.168.1.20"} 0.0
 ```
 
 **What it means:**
-- `1.0` = Transport is connected (CONNECTED + BOUND flags set)
-- `0.0` = Transport exists but is not connected (network issue, mounting, etc.)
+- `1.0` = Every transport to this VIP has CONNECTED + BOUND
+- `0.0` = At least one transport to this VIP is missing CONNECTED and/or BOUND (e.g. `nconnect` with a downed connection)
 
 **When to investigate:**
 - If value is `0.0` for any destination (transport not connected)
@@ -560,7 +568,7 @@ csi_node_nfs_xprt_connected_state{destination="192.168.1.20"} 0.0
 #### `csi_node_nfs_xprt_congested_state`
 
 **Type:** Gauge  
-**Description:** Per-destination congestion state (1 = congested, 0 = not congested).  
+**Description:** Any transport to this destination is congested (CONGESTED or CWND_WAIT flags set).  
 **When you see it:** Only when at least one transport exists to this destination.
 
 **Example Metrics:**
@@ -570,14 +578,14 @@ csi_node_nfs_xprt_connected_state{destination="192.168.1.20"} 0.0
 csi_node_nfs_xprt_congested_state{destination="192.168.1.10"} 0.0
 csi_node_nfs_xprt_congested_state{destination="192.168.1.20"} 0.0
 
-# 192.168.1.10 is congested
+# 192.168.1.10 is congested (at least one transport)
 csi_node_nfs_xprt_congested_state{destination="192.168.1.10"} 1.0
 csi_node_nfs_xprt_congested_state{destination="192.168.1.20"} 0.0
 ```
 
 **What it means:**
-- `1.0` = Transport has CONGESTED or CWND_WAIT flags (flow control active)
-- `0.0` = Transport is not congested
+- `1.0` = At least one transport has CONGESTED or CWND_WAIT (flow control active)
+- `0.0` = No transport to this VIP is congested
 
 **When to investigate:**
 - If value is `1.0` for extended periods (sustained congestion)
@@ -588,7 +596,7 @@ csi_node_nfs_xprt_congested_state{destination="192.168.1.20"} 0.0
 #### `csi_node_nfs_xprt_locked_state`
 
 **Type:** Gauge  
-**Description:** Per-destination locked state (1 = locked, 0 = not locked).  
+**Description:** Any transport to this destination is locked (LOCKED flag set).  
 **When you see it:** Only when at least one transport exists to this destination.
 
 **Example Metrics:**
@@ -600,8 +608,8 @@ csi_node_nfs_xprt_locked_state{destination="192.168.1.20"} 0.0
 ```
 
 **What it means:**
-- `1.0` = Transport has LOCKED flag (transport is locked for exclusive operation)
-- `0.0` = Transport is not locked
+- `1.0` = At least one transport has LOCKED (exclusive operation)
+- `0.0` = No transport to this VIP is locked
 
 **Typical values:**
 - Usually `0.0` (locked state is transient during reconnect)
@@ -614,7 +622,7 @@ csi_node_nfs_xprt_locked_state{destination="192.168.1.20"} 0.0
 #### `csi_node_nfs_xprt_pending_requests`
 
 **Type:** Gauge  
-**Description:** Number of pending RPC requests for this destination.  
+**Description:** Number of pending RPC requests summed over transports to this destination.  
 **When you see it:** Only when at least one transport exists to this destination.
 
 **Example Metrics:**
@@ -630,7 +638,8 @@ csi_node_nfs_xprt_pending_requests{destination="192.168.1.20"} 5.0
 ```
 
 **What it means:**
-- Number of NFS operations waiting for response from this specific VIP
+- Sum of NFS operations waiting for a response across all transports to this VIP
+- With `nconnect`, this is the total across those connections (not a single transport)
 
 **Typical values:**
 - 0-10 = Normal
@@ -646,7 +655,7 @@ csi_node_nfs_xprt_pending_requests{destination="192.168.1.20"} 5.0
 #### `csi_node_nfs_xprt_backlog_depth`
 
 **Type:** Gauge  
-**Description:** Backlog queue depth for this destination.  
+**Description:** Backlog queue depth summed over transports to this destination.  
 **When you see it:** Only when at least one transport exists to this destination.
 
 **Example Metrics:**
@@ -662,7 +671,7 @@ csi_node_nfs_xprt_backlog_depth{destination="192.168.1.20"} 0.0
 ```
 
 **What it means:**
-- Number of requests queued waiting to be sent to this VIP
+- Sum of requests queued waiting to be sent across all transports to this VIP
 
 **Typical values:**
 - 0 = Normal (no flow control)
@@ -678,7 +687,7 @@ csi_node_nfs_xprt_backlog_depth{destination="192.168.1.20"} 0.0
 #### `csi_node_nfs_xprt_mounts`
 
 **Type:** Gauge  
-**Description:** Number of active NFS mounts using this transport destination.  
+**Description:** Number of active CSI NFS mounts using this transport destination.  
 **When you see it:** Only when at least one transport exists to this destination.
 
 **Example Metrics:**

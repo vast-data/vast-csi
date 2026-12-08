@@ -102,7 +102,22 @@ class HelmValues(KubernetesResource):
                     condition="Running",
                     error_msg=f"Pod with label {label} is not running",
                 )
+            self._wait_rollouts()
             logger.info(f"{self.name} pods are running")
+
+        def _wait_rollouts(self):
+            # An in-place upgrade (e.g. a chart version bump) rolls the pods; the
+            # Running check above can match the old pod while it terminates.
+            workloads = self.k8s.kubectl(
+                "get", "deployment,daemonset", "-n", self.namespace,
+                "-l", f"app.kubernetes.io/name={self.name}", "-o", "name",
+            ).split()
+            for workload in workloads:
+                logger.info(f"Waiting for rollout of {workload}")
+                self.k8s.kubectl(
+                    "rollout", "status", workload, "-n", self.namespace,
+                    f"--timeout={int(CHART_READY_TIMEOUT)}s",
+                )
 
         def _pod_labels(self, app: str) -> dict:
             return {"app": app, "app.kubernetes.io/name": self.name}

@@ -12,7 +12,7 @@ ciPipe: null
 imagePullSecret: null
 
 # Operator manager image
-managerImage: docker.io/vastdataorg/csi@sha256:7cd73d9cc3e35ef74ac0efd1e7d4c8a88100c8c259acbbaf9e548dc13e645139
+managerImage: docker.io/vastdataorg/csi@sha256:54faafaa09143deace727c2144e84e6d76e5683cc8746c31f3a1f7bcff1b4e85
 # Operator proxy image
 proxyImage: quay.io/brancz/kube-rbac-proxy@sha256:a6075902738eaf1780390561ea998a53a056ef1d2b312bcbf0e2e81fec084b3c
 
@@ -24,7 +24,7 @@ operatorDocs: "https://support.vastdata.com/s/document-item?bundleId=vast-csi-dr
 
 overrides:
   csiVastPlugin:
-    repository: docker.io/vastdataorg/csi@sha256:0828a97c0a10ba2a0da5b47015b5ddf911104b8a5501b4a753c8e0604d852af5
+    repository: docker.io/vastdataorg/csi@sha256:311e7d9d53cf643241f06231405a5995f68c1c91a9dd9a7f982031b5642ea72b
   csiAttacher:
     repository: registry.k8s.io/sig-storage/csi-attacher@sha256:d69cc72025f7c40dae112ff989e920a3331583497c8dfb1600c5ae0e37184a29
   csiNodeDriverRegistrar:
@@ -40,8 +40,8 @@ overrides:
   csiAddonsController:
     repository: quay.io/csiaddons/k8s-controller@sha256:412ed46f1f93a49aea6a6cb9c33e3bcb131f96bfe3d015314611c27282f472aa
   vastExtensionController:
-    # Multi-arch index digest for v2.7.1-extensions (amd64+arm64). Bundle builds override via EXTENSIONS_TAG.
-    repository: docker.io/vastdataorg/csi@sha256:f33da5c3fa4967458f2b4c7fdb692f2d4943f664cf1e05c27f9752d0360d76ff
+    # Multi-arch index digest for v2.7.4-extensions (amd64+arm64). Bundle builds override via EXTENSIONS_TAG.
+    repository: docker.io/vastdataorg/csi@sha256:a51a35dacc567eaa051078b66534231b3f9166a3430a6adf10e3e16a68a77e35
 
 # Disable if you don't have intention to use snapshots (Enabled by default)
 installSnapshotCRDS: true
@@ -59,9 +59,8 @@ maturity: "stable"
 
 # The version that this operator replaces in the upgrade graph.
 # Example: "2.6.5" will generate "replaces: vast-csi-operator.v2.6.5"
-# Prefer last known-good index head (2.6.8). Broken 2.7.1 is skipped via skipRange.
-replacesVersion: "2.6.8"
+replacesVersion: "2.7.2"
 
 # SemVer range of installed versions that can upgrade directly to this release.
-# Include broken 2.7.1 so clusters that installed it can still upgrade to 2.7.4+.
-skipRange: ">=2.6.5 <2.7.4"
+# Include broken 2.7.1 so clusters that installed it can still upgrade to 2.7.5+.
+skipRange: ">=2.6.5 <2.7.5"

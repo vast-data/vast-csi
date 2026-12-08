@@ -65,11 +65,12 @@ import time
 import queue
 import threading
 from collections import Counter as CollCounter
-
 from enum import Enum
 from contextlib import contextmanager
+from ipaddress import ip_address
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
 from prometheus_client import (
     Counter,
     Histogram,
@@ -95,6 +96,7 @@ from vast_csi.csi_types import (
     UNKNOWN,
 )
 from vast_csi.filesystem_utils import MountInfo, host_commands
+from vast_csi.utils import normalize_ip
 from vast_csi.block_utils import get_hostnqn_from_sysfs, list_nvme_sessions, NVME_CLASS_PATH
 
 # ================================================================
@@ -102,6 +104,8 @@ from vast_csi.block_utils import get_hostnqn_from_sysfs, list_nvme_sessions, NVM
 # ================================================================
 
 XPRT_WORKERS = 3
+# Upper bound on IPs expanded from one VAST NFS 'remoteports=' range
+MAX_REMOTEPORTS_ADDRESSES = 1024
 
 # CSI volume mounts are always under this kubelet subdirectory.
 # This distinguishes them from non-CSI NFS mounts e.g. manual mounts
@@ -326,7 +330,7 @@ class MetricFactory:
             raise RuntimeError("xprt metrics are only available for node services")
         return Gauge(
             "csi_node_nfs_xprt_connected_state",
-            "Transport is connected (CONNECTED and BOUND flags set)",
+            "All transports to this destination are connected (CONNECTED and BOUND flags set)",
             ["destination"],
         )
 
@@ -337,7 +341,7 @@ class MetricFactory:
             raise RuntimeError("xprt metrics are only available for node services")
         return Gauge(
             "csi_node_nfs_xprt_congested_state",
-            "Transport is congested (CONGESTED or CWND_WAIT flags set)",
+            "Any transport to this destination is congested (CONGESTED or CWND_WAIT flags set)",
             ["destination"],
         )
 
@@ -348,7 +352,7 @@ class MetricFactory:
             raise RuntimeError("xprt metrics are only available for node services")
         return Gauge(
             "csi_node_nfs_xprt_locked_state",
-            "Transport is locked (LOCKED flag set)",
+            "Any transport to this destination is locked (LOCKED flag set)",
             ["destination"],
         )
 
@@ -359,7 +363,7 @@ class MetricFactory:
             raise RuntimeError("xprt metrics are only available for node services")
         return Gauge(
             "csi_node_nfs_xprt_pending_requests",
-            "Number of pending RPC requests for this transport",
+            "Number of pending RPC requests summed over transports to this destination",
             ["destination"],
         )
 
@@ -370,7 +374,7 @@ class MetricFactory:
             raise RuntimeError("xprt metrics are only available for node services")
         return Gauge(
             "csi_node_nfs_xprt_backlog_depth",
-            "Backlog queue depth for this transport",
+            "Backlog queue depth summed over transports to this destination",
             ["destination"],
         )
 
@@ -1037,6 +1041,33 @@ def collect_xprt_stats():
 _xprt_previous_destinations = set()
 
 
+def _nfs_server_addresses(mount: MountInfo) -> set[str]:
+    """Return the set of NFS server IPs used by this mount.
+
+    The mount source may be a DNS name (e.g. 'Z5VQ.vip.example.com:/path'), so prefer the
+    kernel-resolved 'addr=' super option. The VAST NFS client also connects to every IP
+    listed in 'remoteports=' ('~'-separated IPs or 'first-last' ranges).
+    """
+    addresses = set()
+    for opt in mount.super_options.split(","):
+        name, _, value = opt.partition("=")
+        if name == "addr" and value:
+            addresses.add(normalize_ip(value))
+        elif name == "remoteports" and value:
+            for part in value.split("~"):
+                start, _, end = part.partition("-")
+                try:
+                    first, last = ip_address(start), ip_address(end or start)
+                except ValueError:
+                    continue  # e.g. remoteports=dns
+                count = int(last) - int(first) + 1
+                if first.version == last.version and 0 < count <= MAX_REMOTEPORTS_ADDRESSES:
+                    addresses.update(str(first + i) for i in range(count))
+    if not addresses and (host := mount.server_host):
+        addresses.add(normalize_ip(host))
+    return addresses
+
+
 def _count_nfs_mounts_per_destination():
     """Count NFS mounts per destination IP from /proc/self/mountinfo.
 
@@ -1051,7 +1082,7 @@ def _count_nfs_mounts_per_destination():
     counts = CollCounter()
     try:
         for mount in MountInfo.from_host():
-            if not mount.fs_type.startswith("nfs") or not mount.server_ip:
+            if not mount.fs_type.startswith("nfs"):
                 continue
             # Skip /host/ prefix duplicates
             if mount.mount_point.startswith(str(host_commands.HOST_MOUNT)):
@@ -1059,7 +1090,7 @@ def _count_nfs_mounts_per_destination():
             # Only count CSI-managed mounts, not manual or non-CSI NFS mounts
             if _CSI_MOUNT_MARKER not in mount.mount_point:
                 continue
-            counts[mount.server_ip] += 1
+            counts.update(_nfs_server_addresses(mount))
     except Exception as e:
         logger.warning(f"Failed to count NFS mounts: {e}")
 
@@ -1158,9 +1189,7 @@ def update_xprt_metrics():
         # Filter transports to only those serving CSI mounts
         csi_transports = []
         for transport in all_transports:
-            dest = transport["remote_addr"]
-            if ":" in dest:
-                dest = dest.rsplit(":", 1)[0]  # Remove port, keep IPv6 safe
+            dest = normalize_ip(transport["remote_addr"])
             if dest in csi_ips:
                 transport["_dest"] = dest  # stash stripped IP for reuse below
                 csi_transports.append(transport)
@@ -1180,41 +1209,32 @@ def update_xprt_metrics():
             sum(1 for x in csi_transports if not x["healthy"])
         )
 
-        # Track current destinations (only those with CSI mounts)
-        current_destinations = set()
-
-        # Update per-transport metrics with VIP label
+        # Several transports can share one destination (nconnect, remoteports),
+        # so aggregate per destination instead of letting the last one win.
+        per_dest = {}
         for transport in csi_transports:
-            dest = transport["_dest"]
-            current_destinations.add(dest)
-
             state_flags = set(transport["state_flags"])
+            agg = per_dest.setdefault(
+                transport["_dest"],
+                {"connected": True, "congested": False, "locked": False, "pending": 0, "backlog": 0},
+            )
+            # Connected only if every transport has both CONNECTED and BOUND flags
+            agg["connected"] &= "CONNECTED" in state_flags and "BOUND" in state_flags
+            # Congested/locked if any transport is (CONGESTED or CWND_WAIT / LOCKED)
+            agg["congested"] |= "CONGESTED" in state_flags or "CWND_WAIT" in state_flags
+            agg["locked"] |= "LOCKED" in state_flags
+            agg["pending"] += transport["pending"]
+            agg["backlog"] += transport["backlog"]
 
-            # Connected state: both CONNECTED and BOUND flags must be set
-            is_connected = "CONNECTED" in state_flags and "BOUND" in state_flags
-            METRIC_FACTORY.xprt_connected_per_dest.labels(destination=dest).set(
-                1 if is_connected else 0
-            )
+        # Track current destinations (only those with CSI mounts)
+        current_destinations = set(per_dest)
 
-            # Congested state: either CONGESTED or CWND_WAIT
-            is_congested = "CONGESTED" in state_flags or "CWND_WAIT" in state_flags
-            METRIC_FACTORY.xprt_congested.labels(destination=dest).set(
-                1 if is_congested else 0
-            )
-
-            # Locked state
-            is_locked = "LOCKED" in state_flags
-            METRIC_FACTORY.xprt_locked.labels(destination=dest).set(
-                1 if is_locked else 0
-            )
-
-            # Queue depths
-            METRIC_FACTORY.xprt_pending_requests.labels(destination=dest).set(
-                transport["pending"]
-            )
-            METRIC_FACTORY.xprt_backlog_depth.labels(destination=dest).set(
-                transport["backlog"]
-            )
+        for dest, agg in per_dest.items():
+            METRIC_FACTORY.xprt_connected_per_dest.labels(destination=dest).set(int(agg["connected"]))
+            METRIC_FACTORY.xprt_congested.labels(destination=dest).set(int(agg["congested"]))
+            METRIC_FACTORY.xprt_locked.labels(destination=dest).set(int(agg["locked"]))
+            METRIC_FACTORY.xprt_pending_requests.labels(destination=dest).set(agg["pending"])
+            METRIC_FACTORY.xprt_backlog_depth.labels(destination=dest).set(agg["backlog"])
 
         # Set mount counts for CSI destinations
         for dest in current_destinations:

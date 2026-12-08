@@ -1,6 +1,8 @@
 """NFS / vastcsi chart test bodies."""
 from datetime import datetime
 import copy
+import json
+import os
 import random
 import string
 
@@ -9,11 +11,13 @@ from vast_csi.common.iterables import grouped
 from lib.random_names import random_nice_name
 from vast_csi.common.timing import wait
 from vast_csi.common.units import MINUTE, GiB
+from vast_csi.utils import is_valid_ip, normalize_ip
 from plumbum import FG
 
 from lib.builders.helm.csi import VastCsiHelmValuesBuilder
-from lib.builders.storage import PVCBuilder, VolumeSnapshotBuilder
+from lib.builders.storage import PVCBuilder, StorageClassBuilder, VolumeSnapshotBuilder
 from lib.builders.workloads import DeploymentBuilder, PodBuilder, StatefulSetBuilder
+from lib.k8s.csi_metrics import CONTROLLER_APP, NODE_APP, CsiPluginPod, scrape_all
 from lib.constants import (
     BUSYBOX_IMAGE,
     CSI_QUOTA_PREFIX,
@@ -31,6 +35,7 @@ from e2e.test_suites.common import (
     assert_text_in_logs,
     container_env,
     files_in_pod,
+    make_writer_pod,
     parse_iso_date,
     pod_logs,
     read_in_pod,
@@ -606,3 +611,340 @@ def test_nfs_local_volume_deletion(system, k8s):
             chart.upgrade(original_values)
         finally:
             system.clusters.ensure_trash_state(True)
+
+
+# ---------------------------------------------------------------------------
+# Prometheus metrics (docs/METRICS_REFERENCE.md)
+# ---------------------------------------------------------------------------
+
+METRICS_TIMEOUT = 2 * MINUTE
+
+XPRT_AGGREGATE_METRICS = {
+    "csi_node_nfs_xprt_total",
+    "csi_node_nfs_xprt_connected",
+    "csi_node_nfs_xprt_pending_requests_total",
+    "csi_node_nfs_xprt_backlog_total",
+    "csi_node_nfs_xprt_unhealthy",
+}
+XPRT_PER_DESTINATION_METRICS = (
+    "csi_node_nfs_xprt_connected_state",
+    "csi_node_nfs_xprt_congested_state",
+    "csi_node_nfs_xprt_locked_state",
+    "csi_node_nfs_xprt_pending_requests",
+    "csi_node_nfs_xprt_backlog_depth",
+    "csi_node_nfs_xprt_mounts",
+)
+
+
+def _wait_counter_increase(pods, name, before, what, **labels):
+    """Wait until *name* (summed over *pods*) rises above its value in the *before* snapshot."""
+    baseline = before.value(name, **labels)
+
+    def increased():
+        current = scrape_all(pods).value(name, **labels)
+        return current if current > baseline else False
+
+    return wait(
+        METRICS_TIMEOUT, increased,
+        message=f"{name}{labels} never rose above {baseline} after {what}",
+    )
+
+
+def _assert_histogram_consistent(snapshot, name, **labels):
+    count = snapshot.value(f"{name}_count", **labels)
+    assert count > 0, f"{name}{labels} has no observations"
+    assert snapshot.value(f"{name}_bucket", le="+Inf", **labels) == count, (
+        f"{name}{labels}: +Inf bucket != _count"
+    )
+    assert snapshot.value(f"{name}_sum", **labels) >= 0
+
+
+def _wait_rpc_recorded(pods, before, method, what, grpc_status_code="OK", **labels):
+    """csi_plugin_operations_total and csi_plugin_operations_seconds both record *method*."""
+    labels = dict(method_name=method, grpc_status_code=grpc_status_code, **labels)
+    _wait_counter_increase(pods, "csi_plugin_operations_total", before, what, **labels)
+    _wait_counter_increase(pods, "csi_plugin_operations_seconds_count", before, what, **labels)
+    _assert_histogram_consistent(scrape_all(pods), "csi_plugin_operations_seconds", **labels)
+
+
+def _wait_mount_op_recorded(node, before, op, what):
+    """csi_node_{mount,umount}_* record a successful NFS operation on this node."""
+    labels = dict(operation_type="nfs", hostname=node.node_name)
+    _wait_counter_increase([node], f"csi_node_{op}_operations_total", before, what, status="success", **labels)
+    _wait_counter_increase([node], f"csi_node_{op}_duration_seconds_count", before, what, **labels)
+    _assert_histogram_consistent(node.scrape(), f"csi_node_{op}_duration_seconds", **labels)
+
+
+def _xprt_flags(state: str) -> set[str]:
+    return set(state.removeprefix("state=").split())
+
+
+def _wait_xprt_destination(node, vip):
+    """Wait for per-destination xprt gauges for *vip* that agree with the node's CSI mounts."""
+    def ready():
+        snap = node.scrape()
+        expected_mounts = sum(1 for m in node.csi_nfs_mounts() if m.addr == vip)
+        reported = snap.value("csi_node_nfs_xprt_mounts", destination=vip)
+        if expected_mounts and reported == expected_mounts:
+            return snap
+        logger.info(
+            f"xprt destination {vip}: mounts reported={reported} expected={expected_mounts}, "
+            f"destinations={sorted(snap.label_values('csi_node_nfs_xprt_mounts', 'destination'))}"
+        )
+        return False
+
+    snap = wait(
+        METRICS_TIMEOUT, ready,
+        message=f"csi_node_nfs_xprt_mounts{{destination={vip!r}}} never matched the CSI mounts on {node.node_name}",
+    )
+    for name in XPRT_PER_DESTINATION_METRICS:
+        assert len(snap.series(name, destination=vip)) == 1, f"expected one {name} series for {vip}"
+    assert snap.value("csi_node_nfs_xprt_connected_state", destination=vip) == 1, (
+        f"a transport to {vip} is not CONNECTED+BOUND"
+    )
+    assert snap.value("csi_node_nfs_xprt_congested_state", destination=vip) in (0, 1)
+    assert snap.value("csi_node_nfs_xprt_locked_state", destination=vip) in (0, 1)
+    assert snap.value("csi_node_nfs_xprt_pending_requests", destination=vip) >= 0
+    assert snap.value("csi_node_nfs_xprt_backlog_depth", destination=vip) >= 0
+
+    assert snap.value("csi_node_nfs_xprt_total") >= 1
+    assert snap.value("csi_node_nfs_xprt_connected") >= 1
+    _assert_xprt_snapshot_consistent(snap)
+    return snap
+
+
+def _assert_xprt_snapshot_consistent(snap):
+    """Aggregate and per-destination xprt gauges come from the same transports in one scrape, so they must agree exactly."""
+    destinations = snap.label_values("csi_node_nfs_xprt_mounts", "destination")
+    non_ip = sorted(d for d in destinations if not is_valid_ip(d))
+    assert not non_ip, f"xprt destination labels must be resolved IPs, got {non_ip}"
+    for name in XPRT_PER_DESTINATION_METRICS:
+        assert snap.label_values(name, "destination") == destinations, (
+            f"{name} destinations {sorted(snap.label_values(name, 'destination'))} != {sorted(destinations)}"
+        )
+
+    for total_name, per_dest_name in (
+        ("csi_node_nfs_xprt_pending_requests_total", "csi_node_nfs_xprt_pending_requests"),
+        ("csi_node_nfs_xprt_backlog_total", "csi_node_nfs_xprt_backlog_depth"),
+    ):
+        assert snap.value(total_name) == snap.value(per_dest_name), (
+            f"{total_name}={snap.value(total_name)} != sum of {per_dest_name}={snap.value(per_dest_name)}"
+        )
+
+    total = snap.value("csi_node_nfs_xprt_total")
+    connected = snap.value("csi_node_nfs_xprt_connected")
+    unhealthy = snap.value("csi_node_nfs_xprt_unhealthy")
+    assert 0 <= connected <= total, f"xprt_connected={connected} outside [0, xprt_total={total}]"
+    assert 0 <= unhealthy <= total, f"xprt_unhealthy={unhealthy} outside [0, xprt_total={total}]"
+    assert total >= len(destinations), f"xprt_total={total} < {len(destinations)} destinations"
+    if all(snap.value("csi_node_nfs_xprt_connected_state", destination=d) == 1 for d in destinations):
+        assert connected == total, (
+            f"every destination reports connected_state=1 but xprt_connected={connected} != xprt_total={total}"
+        )
+
+
+def _wait_xprt_totals_match_sysfs(node):
+    """xprt_total / xprt_connected and per-destination connected_state agree with live sunrpc sysfs.
+
+    connected_state is 1 only when every live transport to the destination is CONNECTED and BOUND.
+    Returns the live transports, or None when the kernel has no xprt-switches sysfs.
+    """
+    if node.sunrpc_transports() is None:
+        logger.warning(f"{node.node_name}: no /sys/kernel/sunrpc/xprt-switches; sysfs cross-check skipped")
+        return None
+
+    def matches():
+        snap = node.scrape()
+        destinations = snap.label_values("csi_node_nfs_xprt_mounts", "destination")
+        live = [
+            t for t in node.sunrpc_transports()
+            if t["dstaddr"] and "CLOSED" not in _xprt_flags(t["state"])
+            and normalize_ip(t["dstaddr"]) in destinations
+        ]
+        connected = sum(1 for t in live if "CONNECTED" in _xprt_flags(t["state"]))
+        total, reported_connected = snap.value("csi_node_nfs_xprt_total"), snap.value("csi_node_nfs_xprt_connected")
+        expected_state = {
+            dest: int(all(
+                {"CONNECTED", "BOUND"} <= _xprt_flags(t["state"])
+                for t in live if normalize_ip(t["dstaddr"]) == dest
+            ))
+            for dest in destinations
+        }
+        reported_state = {
+            dest: snap.value("csi_node_nfs_xprt_connected_state", destination=dest) for dest in destinations
+        }
+        if total == len(live) and reported_connected == connected and reported_state == expected_state:
+            _assert_xprt_snapshot_consistent(snap)
+            return live
+        logger.info(
+            f"xprt metrics differ from sysfs: total={total}/{len(live)} connected={reported_connected}/{connected} "
+            f"connected_state={reported_state}/{expected_state}"
+        )
+        return False
+
+    return wait(METRICS_TIMEOUT, matches, message=f"xprt totals on {node.node_name} never matched sunrpc sysfs")
+
+
+def _wait_xprt_destination_released(node, vip, mounts_before):
+    """After an unmount the destination's mount count drops; at zero all its series are removed."""
+    def released():
+        snap = node.scrape()
+        if mounts_before > 1:
+            return snap.value("csi_node_nfs_xprt_mounts", destination=vip) < mounts_before
+        return not any(snap.series(name, destination=vip) for name in XPRT_PER_DESTINATION_METRICS)
+
+    wait(METRICS_TIMEOUT, released,
+         message=f"xprt series for {vip} were not updated/removed after unmount (had {mounts_before} mounts)")
+
+
+def _run_metrics_volume_lifecycle(k8s, storage_class_name, suffix):
+    """Provision, mount, unmount and delete one volume, checking every metric along the way.
+
+    Returns (mount, live sunrpc transports to the mount's destination or None).
+    """
+    node_name = k8s.nodes.names()[0]
+    node = CsiPluginPod.find(k8s, NODE_APP, node_name=node_name)
+    controllers = CsiPluginPod.find_all(k8s, CONTROLLER_APP)
+    pvc_name = f"pvc-metrics-{suffix}"
+    pod_name = f"metrics-{suffix}"
+
+    node_before, ctrl_before = node.scrape(), scrape_all(controllers)
+    k8s.pvcs.create(PVCBuilder.new(name=pvc_name, access_modes=["ReadWriteOnce"],
+                                   storage_class_name=storage_class_name, storage="1Gi"))
+    k8s.pods.create(make_writer_pod(pod_name, pvc_name, node_name=node_name))
+    k8s.pods.wait(timeout=3 * MINUTE, name=pod_name, error_msg=f"pod {pod_name!r} did not start on {node_name!r}")
+    pv_name = k8s.pvcs.get(name=pvc_name).spec.volumeName
+
+    with logger.indented("checking provision/publish metrics"):
+        _wait_rpc_recorded(controllers, ctrl_before, "CreateVolume", "PVC create")
+        _wait_rpc_recorded(controllers, ctrl_before, "ControllerPublishVolume", "pod start")
+        _wait_rpc_recorded([node], node_before, "NodePublishVolume", "pod start", hostname=node_name)
+        _wait_mount_op_recorded(node, node_before, "mount", "NodePublishVolume")
+
+    mount = wait(MINUTE, lambda: next(iter(node.csi_nfs_mounts(pv_name)), None),
+                 message=f"no CSI NFS mount for {pv_name} on {node_name}")
+    vip = mount.addr
+    assert vip and is_valid_ip(vip), f"mount {mount} has no kernel-resolved addr="
+    logger.info(f"{pv_name} mounted from {mount.source} (addr={vip})")
+
+    with logger.indented(f"checking xprt metrics for {vip}"):
+        snap = _wait_xprt_destination(node, vip)
+        live = _wait_xprt_totals_match_sysfs(node)
+        mounts_before = snap.value("csi_node_nfs_xprt_mounts", destination=vip)
+        to_vip = None if live is None else [t for t in live if normalize_ip(t["dstaddr"]) == vip]
+
+    with logger.indented("checking unpublish metrics"):
+        node_before, ctrl_before = node.scrape(), scrape_all(controllers)
+        k8s.pods.delete(name=pod_name)
+        _wait_rpc_recorded([node], node_before, "NodeUnpublishVolume", "pod delete", hostname=node_name)
+        _wait_mount_op_recorded(node, node_before, "umount", "NodeUnpublishVolume")
+        _wait_xprt_destination_released(node, vip, mounts_before)
+
+    with logger.indented("checking unprovision metrics"):
+        k8s.pvcs.delete(name=pvc_name, wait=False)
+        k8s.pvcs.wait(timeout=5 * MINUTE, name=pvc_name, condition="Deleted",
+                      error_msg=f"PVC {pvc_name!r} was not deleted")
+        _wait_rpc_recorded(controllers, ctrl_before, "ControllerUnpublishVolume", "pod delete")
+        _wait_rpc_recorded(controllers, ctrl_before, "DeleteVolume", "PVC delete")
+
+    return mount, to_vip
+
+
+@pytest.mark.e2e
+@pytest.mark.nfs
+def test_nfs_metrics_endpoints(k8s):
+    """Health endpoints respond and each service exposes only its own metric families.
+
+    The NFS node must expose xprt metrics and no NVMe metrics;
+    the controller must expose no csi_node_* metrics.
+    """
+    nodes = CsiPluginPod.find_all(k8s, NODE_APP)
+    controllers = CsiPluginPod.find_all(k8s, CONTROLLER_APP)
+
+    for pod in nodes + controllers:
+        status, body = pod.http_get("/health")
+        assert status == 200 and json.loads(body) == {"status": "ok"}, f"{pod.name} /health: {status} {body!r}"
+        assert pod.http_get("/healthz")[0] == 200, f"{pod.name} /healthz"
+        assert pod.http_get("/no-such-path")[0] == 404, f"{pod.name} unknown path"
+
+    for node in nodes:
+        names = node.scrape().names()
+        missing = XPRT_AGGREGATE_METRICS - names
+        assert not missing, f"{node.name}: xprt metrics not collected, missing {sorted(missing)}"
+        nvme = sorted(n for n in names if n.startswith("csi_node_nvme_"))
+        assert not nvme, f"{node.name}: NFS node must not expose NVMe metrics: {nvme}"
+
+    for controller in controllers:
+        node_only = sorted(n for n in controller.scrape().names() if n.startswith("csi_node_"))
+        assert not node_only, f"{controller.name}: controller exposes node metrics: {node_only}"
+
+
+@pytest.mark.e2e
+@pytest.mark.nfs
+def test_nfs_metrics_volume_lifecycle(k8s):
+    """RPC, mount/umount and xprt metrics through a full volume lifecycle on a VIP-pool (IP) mount."""
+    _run_metrics_volume_lifecycle(k8s, nfs_storage_class(), random_nice_name(max_length=24))
+
+
+@pytest.mark.e2e
+@pytest.mark.nfs
+def test_nfs_metrics_xprt_dns_mount(system, k8s):
+    """xprt metrics for a volume mounted by random-prefixed VIP DNS name over several transports.
+
+    The mount source looks like 'Z5VQ.<vip-fqdn>:/path'. The name must resolve on the nodes:
+    by default '<vip-with-dashes>.sslip.io' (public wildcard DNS); override with E2E_NFS_VIP_FQDN, which
+    must be a wildcard name, since the driver prepends a random prefix.
+    """
+    vip = system.vippools.list_ips()[-1]
+    if not is_valid_ip(vip) or ":" in vip:
+        pytest.skip(f"sslip.io names need an IPv4 VIP, got {vip!r}")
+    fqdn = os.environ.get("E2E_NFS_VIP_FQDN") or f"{vip.replace('.', '-')}.sslip.io"
+    suffix = random_nice_name(max_length=24)
+
+    node = CsiPluginPod.find(k8s, NODE_APP, node_name=k8s.nodes.names()[0])
+    probe = f"probe{suffix[:8]}.{fqdn}"
+    if not node.resolve(probe):
+        pytest.skip(f"{probe!r} does not resolve on {node.node_name}; set E2E_NFS_VIP_FQDN to a wildcard VIP name")
+
+    storage_class_name = f"nfs-dns-metrics-{suffix}"
+    k8s.storageclasses.create(
+        StorageClassBuilder.new(name=storage_class_name, vip_pool_name=VIPPOOL_NAME)
+        .with_vip_pool_fqdn(fqdn)
+        .with_vip_pool_fqdn_random_prefix(True)
+        .with_mount_options("nconnect=2")
+    )
+
+    mount, to_vip = _run_metrics_volume_lifecycle(k8s, storage_class_name, suffix)
+
+    host = mount.server_host
+    assert not is_valid_ip(host) and host.lower().endswith(f".{fqdn.lower()}"), (
+        f"expected a random-prefixed DNS mount source under {fqdn!r}, got {mount.source!r}"
+    )
+    if "E2E_NFS_VIP_FQDN" not in os.environ:
+        assert mount.addr == vip, f"{mount.source!r} resolved to {mount.addr}, expected {vip}"
+    if to_vip is not None:
+        logger.info(f"{len(to_vip)} transport(s) to {mount.addr} aggregated into one destination series")
+        assert to_vip, f"no live sunrpc transport to {mount.addr}"
+
+
+@pytest.mark.e2e
+@pytest.mark.nfs
+def test_nfs_metrics_failed_operation(k8s):
+    """A failing CreateVolume is recorded with its gRPC status code, not as OK."""
+    controllers = CsiPluginPod.find_all(k8s, CONTROLLER_APP)
+    suffix = random_nice_name(max_length=24)
+    storage_class_name = f"nfs-bad-metrics-{suffix}"
+    pvc_name = f"pvc-bad-metrics-{suffix}"
+
+    before = scrape_all(controllers)
+    # vip_pool_name and vip_pool_fqdn together are rejected by CreateVolume with InvalidArgument.
+    k8s.storageclasses.create(
+        StorageClassBuilder.new(name=storage_class_name, vip_pool_name=VIPPOOL_NAME)
+        .with_vip_pool_fqdn("invalid.example.com", keep_vip_pool_name=True)
+    )
+    k8s.pvcs.create(PVCBuilder.new(name=pvc_name, access_modes=["ReadWriteOnce"],
+                                   storage_class_name=storage_class_name, storage="1Gi"))
+
+    _wait_rpc_recorded(controllers, before, "CreateVolume", "invalid StorageClass",
+                       grpc_status_code="InvalidArgument")
+    assert k8s.pvcs.get(name=pvc_name).status.phase == "Pending"

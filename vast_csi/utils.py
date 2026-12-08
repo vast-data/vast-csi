@@ -396,6 +396,26 @@ def is_valid_ip(ip_str):
         return False
 
 
+def normalize_ip(addr: str) -> str:
+    """
+    Return a canonical IP string so addresses from different kernel sources compare equal.
+    Strips IPv6 brackets, zone ids and an IPv4 ':port' suffix; non-IP values (hostnames) are returned lowercased.
+    """
+    addr = addr.strip()
+    if addr.startswith("["):
+        addr = addr[1:].split("]", 1)[0]
+    addr = addr.split("%", 1)[0]
+    candidates = [addr]
+    if addr.count(":") == 1:
+        candidates.append(addr.rsplit(":", 1)[0])
+    for candidate in candidates:
+        try:
+            return ip_address(candidate).compressed
+        except ValueError:
+            continue
+    return candidates[-1].lower()
+
+
 def wrap_ipv6(ip_or_host: str) -> str:
     try:
         ip = ip_address(ip_or_host)

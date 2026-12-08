@@ -27,7 +27,7 @@ When node metrics are enabled, each CSI node pod serves:
 - **NVMe connect:** `csi_node_nvme_connect_operations_total`, `csi_node_nvme_connect_duration_seconds`
   - Labels: `status`, `hostname`
 - **NFS transport (xprt):** `csi_node_nfs_xprt_total`, `csi_node_nfs_xprt_connected`, per-destination gauges, etc.
-  - Labels vary by metric (aggregate metrics have no labels, per-transport metrics have `destination`)
+  - Labels vary by metric (aggregate metrics have no labels; per-destination gauges use `destination` and aggregate all transports to that VIP — e.g. `nconnect`)
 
 ### Controller Metrics (Deployment/StatefulSet pods)
 
